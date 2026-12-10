@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Steam Wishlist Enhancer
 // @namespace   https://github.com/beerleexc
-// @description Steam愿望单页面功能增强，可在愿望单里直接查看多地区价格、历史最低价、愿望单游戏金额总和，史低价格总和的脚本。 Regional prices, historical lows, totals, and seasonal sale countdowns for Steam wishlists
+// @description 用来在steam愿望单里直接查看多地区价格、历史最低价、愿望单游戏金额总和，史低价格总和的脚本。 Regional prices, historical lows, totals, and seasonal sale countdowns for Steam wishlists
 // @author      beerlee
 // @license     MIT
-// @version     1.8.6
+// @version     1.9.0
 // @include     *://store.steampowered.com/wishlist/*
 // @icon        https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/refs/heads/main/assets/icon.svg
 // @supportURL  https://github.com/beerleexc/Steam-Wishlist-Enhancer/issues
@@ -16,6 +16,8 @@
 // @connect     api.steampowered.com
 // @connect     api.xiaoheihe.cn
 // @connect     open.er-api.com
+// @connect     cdn.jsdelivr.net
+// @connect     latest.currency-api.pages.dev
 // @connect     store.steampowered.com
 // @connect     partner.steamgames.com
 // @connect     steamcommunity.com
@@ -32,13 +34,13 @@
         zh: {
             switchRegion: "切换查询地区", networkError: "网络错误", requestTimeout: "请求超时",
             winter: "❄️ 冬季特卖", spring: "🌱 春季特卖", summer: "☀️ 夏季特卖", autumn: "🍂 秋季特卖",
-            empty: "📊 愿望单为空", ratesMissing: "⚠ 汇率获取失败",
-            lowTotal: "史低合计", currentTotal: "当前合计", lowest: "史低：", current: "当前：", regionLocked: "锁区",
-            saveAtLow: value => `等待史低可省 ${value}`, atLow: n => `${n} 项史低中`,
+            empty: "📊 愿望单为空", ratesMissing: "⚠ 汇率获取失败，暂无法折算人民币",
+            lowTotal: "史低合计", currentTotal: "当前合计", lowest: "史低", current: "当前", regionLocked: "锁区",
+            saveAtLow: value => `等史低可省 ${value}`, atLow: n => `${n} 项史低中`,
             showLow: "展开史低游戏", hideLow: "收起史低游戏",
             includes: value => `含 ${value} 报价`, noLow: n => `⚠ ${n} 项无数据`,
             missing: n => `${n} 项暂无数据`, loadingWishlist: "正在加载愿望单…",
-            checked: (m, n) => `已加载 ${m}/${n}`, checkedOnly: m => `已加载 ${m}`, loaded: "加载完成",
+            checked: (m, n) => `已加载 ${m}/${n}`, loaded: "加载完成",
             backToTop: "返回顶部", backToTopTitle: "点击返回页面顶部",
             bulkAdd: "全部加购", bulkPreparing: "正在准备…", bulkAdding: n => `正在加购 ${n} 项…`,
             bulkAdded: n => `已加购 ${n} 项`, bulkNone: "无可加购项目", bulkFailed: "加购失败，点击重试",
@@ -59,7 +61,7 @@
             showLow: "Show historical-low games", hideLow: "Hide historical-low drawer",
             includes: value => `Includes ${value} prices`, noLow: n => `⚠ No data for ${n} ${n === 1 ? "item" : "items"}`,
             missing: n => `${n} items unavailable`, loadingWishlist: "Loading wishlist…",
-            checked: (m, n) => `Checked ${m} / ${n}`, checkedOnly: m => `Checked ${m}`, loaded: "Loading complete",
+            checked: (m, n) => `Checked ${m} / ${n}`, loaded: "Loading complete",
             backToTop: "Back to top", backToTopTitle: "Back to top",
             bulkAdd: "Add all to cart", bulkPreparing: "Preparing…", bulkAdding: n => `Adding ${n} items…`,
             bulkAdded: n => `Added ${n} items`, bulkNone: "Nothing to add", bulkFailed: "Failed — retry",
@@ -134,37 +136,75 @@
         data: data,
         headers: { "Content-Type": "application/json", ...headers }
     });
-    const FX_URL = "https://open.er-api.com/v6/latest/USD";
     const FX_KEY = "steamHistoryFxRates";
     const FX_TTL = 24 * 60 * 60 * 1e3;
+    // CDN 主源 + 同数据镜像 + er-api 兜底，避免单一慢主机拖垮汇率
+    const FX_SOURCES = [
+        { url: "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", fawaz: true },
+        { url: "https://latest.currency-api.pages.dev/v1/currencies/usd.json", fawaz: true },
+        { url: "https://open.er-api.com/v6/latest/USD", fawaz: false }
+    ];
     let fxLive = store.read(FX_KEY, FX_TTL);
+    let fxStale = store.read(FX_KEY, null);
     let fxPending = null;
     let fxTried = false;
+    let fxRev = 0;
+    let fxRetryTimer = null;
+    let fxRetryDelay = 30e3;
+    function parseFx(d, fawaz) {
+        let rates;
+        if (fawaz) {
+            if (!d || !d.usd) return null;
+            rates = {};
+            Object.keys(d.usd).forEach(k => { const v = Number(d.usd[k]); if (v > 0) rates[k.toUpperCase()] = v; });
+        } else {
+            if (!d || d.result !== "success" || !d.rates) return null;
+            rates = d.rates;
+        }
+        return rates.CNY > 0 ? { usdTo: rates } : null;
+    }
+    async function fetchFxChain() {
+        for (const src of FX_SOURCES) {
+            try {
+                const rates = parseFx(await getJSON({ url: src.url, headers: { Accept: "application/json" }, timeout: 20e3 }), src.fawaz);
+                if (rates) return rates;
+            } catch (_) {}
+        }
+        return null;
+    }
     function ensureRates() {
         if (fxLive) return Promise.resolve(fxLive);
         if (!fxPending) {
-            fxPending = getJSON({
-                url: FX_URL,
-                headers: { Accept: "application/json" },
-                timeout: 15e3
-            }).then(d => {
-                if (d.result !== "success" || !d.rates || !(d.rates.CNY > 0)) return null;
-                fxLive = { usdTo: d.rates };
-                store.write(FX_KEY, fxLive);
-                return fxLive;
-            }).catch(() => null).then(v => {
+            fxPending = fetchFxChain().then(rates => {
                 fxPending = null;
                 fxTried = true;
-                return v;
+                if (rates) {
+                    fxLive = fxStale = rates;
+                    fxRev++;
+                    store.write(FX_KEY, rates);
+                    fxRetryDelay = 30e3;
+                } else {
+                    scheduleFxRetry();
+                }
+                return rates;
             });
         }
         return fxPending;
     }
+    function scheduleFxRetry() {
+        if (fxLive || fxRetryTimer) return;
+        fxRetryTimer = setTimeout(() => {
+            fxRetryTimer = null;
+            fxRetryDelay = Math.min(fxRetryDelay * 2, 5 * 60e3);
+            ensureRates().then(v => { if (v) scheduleSummary(); });
+        }, fxRetryDelay);
+    }
     function cnyPerUnit(currency) {
         if (currency === "CNY") return 1;
-        if (!fxLive) return null;
-        const perUsd = currency === "USD" ? 1 : fxLive.usdTo[currency];
-        return perUsd > 0 ? fxLive.usdTo.CNY / perUsd : null;
+        const rates = fxLive || fxStale;
+        if (!rates) return null;
+        const perUsd = currency === "USD" ? 1 : rates.usdTo[currency];
+        return perUsd > 0 ? rates.usdTo.CNY / perUsd : null;
     }
     const formatPrice = (amount, currency) => {
         if (amount == null || isNaN(amount)) return "?";
@@ -255,7 +295,7 @@
                         const info = otherPrices[key];
                         if (!info || !info.price || !(info.price.amount > 0)) return;
                         const locked = out[key] || (out[key] = {});
-                        // 候选键先被记为 noPrice，这里必须改判为锁区，否则 merge 会走 noPrice 分支丢掉锁区态
+                        // 必须撤销 noPrice，否则 merge 走 noPrice 分支丢掉锁区态
                         locked.regionLocked = true;
                         delete locked.noPrice;
                         if (locked.discountEndsAt == null && Number(info.cut) > 0 && Number.isFinite(info.discountEndsAt)) {
@@ -307,7 +347,7 @@
             const low = await fetchXhhLowest(appid, country);
             if (gen !== generation) return;
             if (low && (country === "az" || country === "tr" || country === "ar")) {
-                // 小黑盒对这些地区的价格有取整，用 Steam 原价与史低折扣按 Steam 规则重算。
+                // 小黑盒对这些地区的价格取整，按 Steam 原价×史低折扣重算
                 const cents = Math.floor(current.regularCents * (100 - low.cut) / 100);
                 const exact = cents / 100;
                 if (low.cut > 0 && cents > 0 && low.price.currency === current.price.currency
@@ -319,7 +359,6 @@
             }
         }
     }
-    // Augmented app 无史低时，用 best_purchase_option 中保留的 packageid 合并为一次 subs 请求。
     async function attachPackageLows(chunk, country, merged, gen) {
         const appsByPackage = new Map;
         chunk.app.forEach(appid => {
@@ -344,7 +383,6 @@
             });
         });
     }
-    // aug 为主，steam 补齐
     function mergeRegionPrices(aug, steam) {
         if (!steam) return aug;
         Object.keys(aug).forEach(key => {
@@ -538,6 +576,14 @@
         const vanity = href.match(/\/(?:wishlist\/)?id\/([^/?#]+)/);
         return vanity ? { vanity: decodeURIComponent(vanity[1]) } : null;
     }
+    function steamIdFromDom() {
+        const links = document.querySelectorAll('a[href*="/profiles/"]');
+        for (const a of links) {
+            const m = a.getAttribute("href").match(/\/profiles\/(\d{17})/);
+            if (m && STEAM_ID_RE.test(m[1])) return m[1];
+        }
+        return null;
+    }
     function readWishlistSsrData() {
         const node = document.getElementById("valve-ssr-data");
         if (!node) return null;
@@ -562,18 +608,24 @@
         const parsed = wishlistSteamIdFromHref(location.href);
         if (typeof parsed === "string") return parsed;
         if (parsed && parsed.vanity) {
-            const xml = await request({
+            const xmlP = request({
                 url: `https://steamcommunity.com/id/${encodeURIComponent(parsed.vanity)}/?xml=1`
-            });
-            const match = xml.match(/<steamID64>(\d{17})<\/steamID64>/);
-            if (!match || !STEAM_ID_RE.test(match[1])) throw new Error("无法解析自定义 URL");
-            return match[1];
+            }).then(xml => {
+                const m = xml.match(/<steamID64>(\d{17})<\/steamID64>/);
+                return (m && STEAM_ID_RE.test(m[1])) ? m[1] : null;
+            }).catch(() => null);
+            const pageId = wishlistSteamIdFromPage();
+            if (pageId) return pageId;
+            const fromXml = await xmlP;
+            if (fromXml) return fromXml;
         }
         const fromPage = wishlistSteamIdFromPage();
         if (fromPage) return fromPage;
+        const domId = steamIdFromDom();
+        if (domId) return domId;
         throw new Error("当前页找不到 Steam ID");
     }
-    async function fetchSteamWishlistItems() {
+    async function fetchWishlistItems() {
         const tokenPromise = readWebApiToken();
         const steamId = await resolveWishlistSteamId();
         const token = await tokenPromise;
@@ -586,35 +638,6 @@
         const ids = [ ...new Set(items.map(item => item && item.appid).filter(id => Number.isSafeInteger(id) && id > 0)) ];
         if (!ids.length) throw new Error("愿望单为空或未公开");
         return ids.map(id => ({ key: `app/${id}`, id: String(id) }));
-    }
-    async function fetchWishlistItems() {
-        try {
-            return await fetchSteamWishlistItems();
-        } catch {
-        }
-        try {
-            const resp = await fetch(location.protocol + `//store.steampowered.com/dynamicstore/userdata/?_=${Date.now()}`, {
-                headers: { "Cache-Control": "no-cache", Pragma: "no-cache" }, credentials: "include"
-            });
-            if (!resp.ok) return null;
-            const text = await resp.text();
-            const raw = (JSON.parse(text) || {}).rgWishlist;
-            if (!raw || typeof raw !== "object") return null;
-            let values = raw;
-            if (!Array.isArray(raw)) {
-                const keys = Object.keys(raw);
-                values = keys.length && keys.every(key => /^\d+$/.test(key) && Number(key) > 0) ? keys : Object.values(raw);
-            }
-            const ids = new Set;
-            values.forEach(value => {
-                if (value && typeof value === "object") value = value.appid ?? value.appID ?? value.id ?? value.value;
-                const id = Number(value);
-                if (Number.isSafeInteger(id) && id > 0) ids.add(String(id));
-            });
-            return [ ...ids ].map(id => ({ key: `app/${id}`, id: id }));
-        } catch {
-            return null;
-        }
     }
     function isOwnWishlist() {
         const data = readWishlistSsrData();
@@ -675,53 +698,6 @@
         if (countAnchor && countAnchor.isConnected && (!scope || scope.contains(countAnchor)) && readCountFromText(countAnchor.textContent) != null) return countAnchor;
         countAnchor = scanCountNode();
         return countAnchor;
-    }
-    function readExpectedCount() {
-        const anchor = findCountNode();
-        if (!anchor) return 0;
-        const replaced = lowOnly && nativeLowCountNode && (anchor === nativeLowCountNode || anchor.contains(nativeLowCountNode));
-        const text = replaced ? nativeLowCountText : anchor.textContent;
-        return readCountFromText(text) || 0;
-    }
-    function refreshExpected() {
-        expectedCount = serverWishlistLoaded ? Math.max(expectedCount, wishlistIds.size) : Math.max(expectedCount, readExpectedCount(), wishlistIds.size);
-    }
-    let programmaticScroll = false;
-    let lastUserScrollAt = 0;
-    window.addEventListener("scroll", () => {
-        if (!programmaticScroll) lastUserScrollAt = Date.now();
-    }, { passive: true });
-    async function harvestByScroll() {
-        const mobile = isMobileUI();
-        const scroller = document.scrollingElement || document.documentElement;
-        const startPos = scroller.scrollTop;
-        const deadline = Date.now() + (mobile ? 15e3 : 3e4);
-        const maxStagnant = mobile ? 3 : 5;
-        const loadWait = mobile ? 500 : 700;
-        let size = wishlistIds.size, stagnant = 0, exhausted = false;
-        programmaticScroll = true;
-        try {
-            while (wishlistIds.size < expectedCount && Date.now() < deadline) {
-                if (Date.now() - lastUserScrollAt < 1500) break;
-                scroller.scrollTop = scroller.scrollHeight;
-                await sleep(loadWait);
-                syncRows();
-                if (wishlistIds.size === size) {
-                    if (++stagnant >= maxStagnant) {
-                        exhausted = true;
-                        break;
-                    }
-                } else {
-                    stagnant = 0;
-                    size = wishlistIds.size;
-                }
-                updateCollectionProgress();
-            }
-            return exhausted;
-        } finally {
-            scroller.scrollTop = startPos;
-            programmaticScroll = false;
-        }
     }
     function syncRows() {
         harvest(document);
@@ -844,18 +820,23 @@
     }
     let sumCache = null;
     function summarize() {
-        const sig = `${dataVersion}|${wishlistIds.size}|${fetchedKeys.size}|${fxLive ? 1 : 0}${fxTried ? 1 : 0}`;
+        const sig = `${dataVersion}|${wishlistIds.size}|${fetchedKeys.size}|${fxRev}|${fxLive || fxStale ? 1 : 0}${fxTried ? 1 : 0}`;
         if (sumCache && sumCache.sig === sig) return sumCache.value;
         let counted = 0, noLow = 0, atLow = 0, missing = 0;
-        let lowSum = 0, curSum = 0, saveSum = 0, atLowSum = 0;
+        let lowSum = 0, curSum = 0, saveSum = 0;
         const currencies = new Set;
-        const lowNative = {}, curNative = {}, atLowNative = {};
+        const lowNative = {}, curNative = {};
         wishlistIds.forEach((_, key) => {
             const info = prices[key];
             if (info && info.noPrice) return;
             const lp = info && info.lowest && info.lowest.price;
             const cp = info && info.current && info.current.price;
+            if (lp && lp.currency) currencies.add(lp.currency);
             if (cp && cp.currency) currencies.add(cp.currency);
+            if (info && isAtHistoricalLow(info.lowest, info.current)) atLow++;
+            if (lp && Number.isFinite(lp.amount)) lowNative[lp.currency] = (lowNative[lp.currency] || 0) + lp.amount;
+            const curPrice = cp || lp;
+            if (curPrice && Number.isFinite(curPrice.amount)) curNative[curPrice.currency] = (curNative[curPrice.currency] || 0) + curPrice.amount;
             const lowCNY = lp ? toBaseCNY(lp.amount, lp.currency) : null;
             const curCNY = cp ? toBaseCNY(cp.amount, cp.currency) : null;
             if (lowCNY == null && curCNY == null) {
@@ -863,24 +844,13 @@
                 return;
             }
             counted++;
-            if (lowCNY != null) {
-                lowSum += lowCNY;
-                lowNative[lp.currency] = (lowNative[lp.currency] || 0) + lp.amount;
-            } else noLow++;
+            if (lowCNY != null) lowSum += lowCNY;
+            else noLow++;
             if (curCNY != null) {
                 curSum += curCNY;
-                curNative[cp.currency] = (curNative[cp.currency] || 0) + cp.amount;
-                if (lowCNY != null) {
-                    if (isAtHistoricalLow(info.lowest, info.current)) {
-                        atLow++;
-                        atLowSum += curCNY;
-                        atLowNative[cp.currency] = (atLowNative[cp.currency] || 0) + cp.amount;
-                    }
-                    saveSum += Math.max(0, curCNY - lowCNY);
-                }
+                if (lowCNY != null) saveSum += Math.max(0, curCNY - lowCNY);
             } else {
                 curSum += lowCNY;
-                curNative[lp.currency] = (curNative[lp.currency] || 0) + lp.amount;
             }
         });
         const value = {
@@ -888,10 +858,8 @@
             counted: counted,
             noLow: noLow,
             missing: missing,
-            ratesMissing: !fxLive && fxTried,
+            ratesMissing: !(fxLive || fxStale) && fxTried && [...currencies].some(c => c !== "CNY"),
             atLow: atLow,
-            atLowSum: atLowSum,
-            atLowNative: atLowNative,
             lowSum: lowSum,
             curSum: curSum,
             save: saveSum,
@@ -952,10 +920,13 @@
             });
             if (!insertSummary(box, host)) {
                 const anchor = findCountNode();
-                if (!anchor) return null;
-                const line = outermostFlexLine(anchor);
-                if (!line.parentElement) return null;
-                line.parentElement.insertBefore(box, line.nextSibling);
+                const line = anchor ? outermostFlexLine(anchor) : null;
+                if (line && line.parentElement) line.parentElement.insertBefore(box, line.nextSibling);
+                else {
+                    const early = document.querySelector("#StoreTemplate, #wishlist_index_content, .wishlist_content");
+                    if (!early) return null;
+                    early.insertBefore(box, early.firstChild);
+                }
             }
         }
         barNode = box;
@@ -965,6 +936,12 @@
     function revealBar(box) {
         box.dataset.ready = "1";
         box.style.visibility = "";
+    }
+    function renderEarlyBar() {
+        const box = getSummaryBox();
+        if (!box) return;
+        writeIfChanged(summaryBody(box), `<span class="dim">${T.loadingWishlist}</span>`);
+        revealBar(box);
     }
     function placeControls(box) {
         if (countryControls && countryControls.parentNode !== box) box.appendChild(countryControls);
@@ -1058,14 +1035,20 @@
         const hit = store.read(SALE_KEY, v => v && v.ok ? SALE_TTL : SALE_FAIL_TTL);
         return hit && Array.isArray(hit.sales) ? hit.sales.filter(s => s.endMs > Date.now()) : [];
     }
+    let salesPromise = null;
     function loadSales() {
+        if (salesPromise) return salesPromise;
         const cached = cachedSales();
         if (cached.length) return Promise.resolve(cached);
         const finish = (sales, ok) => {
             store.write(SALE_KEY, { sales: sales, ok: ok });
             return sales;
         };
-        return request({ url: SALE_URL }).then(html => finish(salesFromSteamworks(html), true)).catch(() => finish([], false));
+        salesPromise = request({ url: SALE_URL }).then(html => finish(salesFromSteamworks(html), true)).catch(() => {
+            salesPromise = null;
+            return finish([], false);
+        });
+        return salesPromise;
     }
     function pickSale(sales) {
         const now = Date.now();
@@ -1127,7 +1110,7 @@
         const live = saleIsLive(sale, now);
         const left = Math.floor(((live ? sale.endMs : sale.startMs) - now) / 6e4);
         writeText(cdNodes.state, live ? T.endsIn : T.startsIn);
-        // 补零填满 2ch 定宽槽，避免个位数右对齐时左侧留白
+        // 补零填满 2ch 定宽槽，避免单位数时数字左侧留白
         writeText(cdNodes.days, String(Math.floor(left / 1440)).padStart(2, "0"));
         writeText(cdNodes.hours, String(Math.floor(left % 1440 / 60)).padStart(2, "0"));
         writeText(cdNodes.mins, String(left % 60).padStart(2, "0"));
@@ -1144,6 +1127,7 @@
     function tickCountdown() {
         if (currentSale && currentSale.endMs <= Date.now()) {
             currentSale = null;
+            salesPromise = null;
             GM_setValue(SALE_KEY, null);
             refreshSale();
         }
@@ -1168,7 +1152,7 @@
                 if (!info || !isAtHistoricalLow(info.lowest, info.current)) continue;
                 matches.push(`[data-appid="${id}"]`, `:has(a[href*="/app/${id}/"], a[href$="/app/${id}"], a[href*="/app/${id}?"], a[href*="/app/${id}#"])`);
             }
-            // 原生虚拟列表会在 MutationObserver 前测量新行，筛选不能依赖稍后才补上的类。
+            // 虚拟列表先测量新行再触发回调，筛选必须走 CSS 而非稍后补的类
             const rule = matches.length ? `body.shc-low-only :is(${ROW_SELECTOR}):not(${matches.join(",")}) { display: none !important; }` : "";
             if (lowFilterStyle.textContent !== rule) lowFilterStyle.textContent = rule;
         }
@@ -1179,7 +1163,7 @@
         host.classList.toggle("shc-low-drawer-open", lowOnly);
         return host;
     }
-    // 抽屉展开时 Steam 滚动会重建行节点，需在观察器回调里先无条件补类再尽量同步绘制，避免逐帧闪回原生列表。
+    // 滚动重建的新行在 paintRow 前可见，先无条件补画防闪回原生列表
     function hideNewRowsInLowOnly(records) {
         records.forEach(record => record.addedNodes.forEach(node => {
             if (node.nodeType !== 1) return;
@@ -1238,11 +1222,23 @@
         }
         return button.outerHTML;
     }
+    function repaintRowsAfterToggle() {
+        // 收起后虚拟列表分批重建行节点，IO 可能漏画；多轮补画覆盖重建时序
+        const pass = () => {
+            observeRows();
+            document.querySelectorAll(ROW_SELECTOR).forEach(paintRow);
+        };
+        pass();
+        [150, 400, 800, 1500].forEach(ms => setTimeout(pass, ms));
+    }
     function toggleLowOnlyDrawer() {
         lowOnly = !lowOnly;
         renderSummary();
-        if (!lowOnly) return;
-        // 入场动画只在用户展开时播一次；跟着容器类走的话，滚动重建容器会把动画一起重播，表现为"闪一下"
+        if (!lowOnly) {
+            repaintRowsAfterToggle();
+            return;
+        }
+        // 动画只在展开时播一次；跟随容器类会被滚动重建重播，表现为闪烁
         const host = rowsHost();
         if (host) {
             host.classList.add("shc-low-drawer-enter");
@@ -1268,19 +1264,17 @@
             return;
         }
         const noLowAtAll = s.counted > 0 && s.noLow === s.counted;
-        // 主金额用地区原生货币，括号里折算人民币；只有单一非人民币币种时才需要括号。
         const totalText = (cny, map) => {
             const keys = Object.keys(map).filter(c => c !== "CNY" && map[c] > 0);
+            if (!(fxLive || fxStale) && keys.length) return Object.keys(map).filter(c => map[c] > 0).map(c => formatPrice(map[c], c)).join(" + ");
             return keys.length === 1 ? formatPrice(map[keys[0]], keys[0]) + T.native(formatCNY(cny)) : formatCNY(cny);
         };
         const seg = html => `<span class="shc-seg">${html}</span>`;
-        // 史低视图只展示史低游戏，合计即该页金额，不再显示史低合计与史低可省
-        const parts = s.ratesMissing ? [ `<span class="warn">${T.ratesMissing}</span>` ]
-            : lowOnly ? [ seg(`<span class="dim">${T.currentTotal}</span> <span class="cur">${totalText(s.atLowSum, s.atLowNative)}</span>`) ]
-            : [ seg(`<span class="label">${T.lowTotal}</span> <span class="main">${noLowAtAll ? "—" : totalText(s.lowSum, s.lowNative)}</span>`) , seg(`<span class="dim">${T.currentTotal}</span> <span class="cur">${totalText(s.curSum, s.curNative)}</span>`) ];
-        if (!lowOnly && !s.ratesMissing && s.save > .005) parts.push(`<span class="save">${T.saveAtLow(`<span class="shc-money">${formatCNY(s.save)}</span>`)}</span>`);
+        const parts = [ seg(`<span class="label">${T.lowTotal}</span> <span class="main">${noLowAtAll ? "—" : totalText(s.lowSum, s.lowNative)}</span>`) , seg(`<span class="dim">${T.currentTotal}</span> <span class="cur">${totalText(s.curSum, s.curNative)}</span>`) ];
+        if (s.save > .005) parts.push(`<span class="save">${T.saveAtLow(`<span class="shc-money">${formatCNY(s.save)}</span>`)}</span>`);
         const nonCNY = s.currencies.filter(c => c !== "CNY");
         if (nonCNY.length && s.currencies.length > 1) parts.push(`<span class="dim">${T.includes(nonCNY.join("/"))}</span>`);
+        if (s.ratesMissing) parts.push(`<span class="warn">${T.ratesMissing}</span>`);
         if (s.noLow) parts.push(`<span class="warn">${T.noLow(s.noLow)}</span>`);
         if (s.missing) parts.push(`<span class="warn">${T.missing(s.missing)}</span>`);
         const lowButton = s.atLow > 0 || lowOnly ? nativeMenuButtonHTML(T.atLow(s.atLow), lowOnly, drawerHost && drawerHost.id || "shc-low-drawer", lowOnly ? T.hideLow : T.showLow) : "";
@@ -1497,19 +1491,18 @@
     let progressCompleted = false;
     let progressCompletionTimer = null;
     function updateCollectionProgress() {
+        // 总数未就绪时先显示"返回顶部"，保证按钮与顶部汇总栏同步出现
+        if (!expectedCount) return setProgress(T.backToTop, false);
         let checked = 0;
         for (const key of wishlistIds.keys()) if (checkedIds.has(key)) checked++;
+        const total = expectedCount;
         const busy = !!(collecting || draining || pendingIds.size > 0);
-        // 分母用真实愿望单总数，不用已渲染条目数
-        const total = Math.max(wishlistIds.size, expectedCount);
-        if (busy || !checked || checked < total) {
+        if (!total || checked < total) {
             clearTimeout(progressCompletionTimer);
             progressCompletionTimer = null;
             progressCompleted = false;
-            // 总数未就绪时不显示分母，避免闪一个错误的总数
-            if (busy && total) return setProgress(serverWishlistLoaded ? T.checked(checked, total) : T.checkedOnly(checked), true);
-            if (!checked) return hideProgress();
-            return setProgress(T.backToTop, false);
+            if (!total) return hideProgress();
+            return setProgress(T.checked(checked, total), busy);
         }
         if (!progressCompleted) {
             progressCompleted = true;
@@ -1529,25 +1522,19 @@
         try {
             syncRows();
             renderSummary();
-            const serverItems = await fetchWishlistItems();
+            const serverItems = await wishlistItemsPromise;
             if (run !== generation) return;
             if (serverItems) {
+                expectedCount = Math.max(expectedCount, serverItems.length);
                 const serverKeys = new Set(serverItems.map(item => item.key));
                 if (isOwnWishlist() || [ ...wishlistIds.keys() ].every(key => serverKeys.has(key))) {
                     serverWishlistLoaded = true;
-                    expectedCount = serverItems.length;
                     serverItems.forEach(item => wishlistIds.set(item.key, item));
                 }
             }
-            if (!serverWishlistLoaded) refreshExpected();
             queuePrices();
             renderSummary();
-            if (!serverWishlistLoaded && expectedCount && wishlistIds.size < expectedCount) {
-                updateCollectionProgress();
-                const exhausted = await harvestByScroll();
-                if (exhausted && !serverWishlistLoaded) expectedCount = wishlistIds.size;
-            }
-        } finally {
+        } catch {} finally {
             collecting = Math.max(0, collecting - 1);
             if (isFilteredView()) queuePrices();
             renderSummary();
@@ -1624,6 +1611,9 @@
         if (cs.display === "flex" || cs.display === "inline-flex") {
             row.style.flexWrap = "wrap";
             el.style.flex = "0 0 100%";
+        } else if (cs.display.includes("grid")) {
+            // grid 行里自动放置会落入窄隐式列，必须显式跨满整行
+            el.style.gridColumn = "1 / -1";
         }
         const indent = Math.max(0, link.getBoundingClientRect().left - row.getBoundingClientRect().left);
         el.style.paddingLeft = `${Math.round(indent + 10)}px`;
@@ -1689,23 +1679,10 @@
         }
         return null;
     }
-    // 史低/当前价格行沿用"发行日期"行的原生文字样式；史低/锁区行保留脚本加粗与蓝/红配色。
-    function applyNativePriceStyle(el, row) {
-        const label = directLabelOf(row, RELEASE_LABEL_RE);
-        if (!label) return;
-        const labelStyle = copyDiscountTextStyle(el, label, [ "fontFamily", "fontSize", "fontStyle", "lineHeight", "letterSpacing" ]);
-        if (el.classList.contains("at-low") || el.classList.contains("locked")) return;
-        el.style.fontWeight = labelStyle.fontWeight;
-        const value = label.nextElementSibling;
-        el.style.color = value ? getComputedStyle(value).color : labelStyle.color;
-        if (value) for (const part of el.querySelectorAll(".shc-price-label")) part.style.color = labelStyle.color;
-    }
     function insertPriceLine(row, link, info, state) {
-        const mobile = isMobilePriceLayout(row);
+        const mobile = steamMobileLayout(row) ?? isMobileUI();
         const el = createPriceElement(info, state, mobile);
-        applyNativePriceStyle(el, row);
-        // 布局模式也进签名，模式变化时强制重插
-        el.dataset.sig = `${state === "price" ? priceSignature(info) : state}${mobile ? "|m" : "|d"}`;
+        el.dataset.sig = state === "price" ? priceSignature(info) : state;
         el.dataset.layoutVersion = String(priceLayoutVersion);
         const anchor = titleLinkOf(row, link);
         const host = rowHost(row, anchor);
@@ -1716,13 +1693,7 @@
             const card = cardGridOf(row, leaf || item || anchor, true);
             const lower = card && [ ...card.children ].find(n => /\blower\b/.test(getComputedStyle(n).gridArea));
             if (lower) {
-                // Steam 在 ≤500px 用 6 行网格、501~910px 用 4 行网格，按实际行数选对应行高模板，避免错配溢出。
-                const rowCount = getComputedStyle(card).gridTemplateRows.split(" ").filter(Boolean).length;
-                card.classList.toggle("shc-mobile-price-card", rowCount === 6);
-                card.classList.toggle("shc-mobile-price-card-4", rowCount === 4);
-                // lower 格默认在固定行高里垂直居中，钉到行顶后价格行与发行日期行精确对齐。
-                lower.style.alignSelf = "start";
-                el.classList.add("in-lower");
+                card.classList.add("shc-mobile-price-card");
                 lower.appendChild(el);
             }
             else {
@@ -1744,8 +1715,7 @@
             }
         }
         if (host === row) fallbackIntoRow(el, row, anchor);
-        // 直接挂到 grid 卡片上时，不指定跨列会被自动排到最窄的拖拽列，文字被挤成一字一行
-        if (getComputedStyle(host).display.includes("grid")) el.style.gridColumn = "1 / -1";
+        else if (getComputedStyle(host).display.includes("grid")) el.style.gridColumn = "1 / -1";
         host.appendChild(el);
     }
     function discountTimeText(end, now = Date.now()) {
@@ -1790,47 +1760,14 @@
         const title = T.discountEndsAt(new Date(end).toLocaleString(IS_ZH ? "zh-CN" : "en-US"));
         if (el.title !== title) el.title = title;
     }
-    // 按 grid-area 名称取卡片网格的直接子格
-    function areaCellOf(row, name) {
-        const card = cardGridOf(row, row.querySelector("img") || row, true);
-        if (!card) return null;
-        return [ ...card.children ].find(n => new RegExp(`\\b${name}\\b`).test(getComputedStyle(n).gridArea)) || null;
-    }
     function mobileDiscountHosts(row) {
-        const capsule = areaCellOf(row, "capsule");
-        if (!capsule) return null;
-        return { capsule, title: areaCellOf(row, "title") };
-    }
-    function styleDiscountInline(el) {
-        restoreDiscountPurchase(el);
-        el.style.position = "static";
-        el.style.left = el.style.top = el.style.height = el.style.right = "";
-        el.style.transform = "";
-        el.style.display = "inline-flex";
-        el.style.alignItems = "center";
-        el.style.alignSelf = "center";
-        el.style.margin = "0 0 0 auto";
-        el.style.width = "max-content";
-        el.style.maxWidth = "55%";
-        el.style.overflow = "hidden";
-        el.style.textOverflow = "ellipsis";
-        el.style.whiteSpace = "nowrap";
-        el.style.flex = "0 0 auto";
-    }
-    // 无"我的类别"行的卡（好友愿望单）：倒计时贴右落在 mid 格，与有类别行页面保持同一行位置。
-    function placeDiscountInMidArea(el, row) {
-        const mid = areaCellOf(row, "mid");
-        if (!mid) return false;
-        styleDiscountInline(el);
-        el.style.textAlign = "right";
-        if (el.parentElement !== mid) mid.appendChild(el);
-        el._shcMobileAnchor = null;
-        el._shcCategoryLine = null;
-        return true;
+        const card = cardGridOf(row, row, true);
+        if (!card) return null;
+        const cellOfArea = name => [ ...card.children ]
+            .find(cell => new RegExp(`\\b${name}\\b`).test(getComputedStyle(cell).gridArea));
+        return { capsule: cellOfArea("capsule"), title: cellOfArea("title") };
     }
     function placeMobileDiscount(el, row) {
-        restoreDiscountPurchase(el);
-        if (placeDiscountInMidArea(el, row)) return true;
         const hosts = mobileDiscountHosts(row);
         const capsule = hosts && hosts.capsule;
         if (!capsule) return false;
@@ -1848,7 +1785,6 @@
         el.style.overflow = "hidden";
         el.style.textOverflow = "ellipsis";
         el.style.zIndex = "10";
-        el._shcCapsuleStyle = { host: capsule, position: capsule.style.position, overflow: capsule.style.overflow };
         if (getComputedStyle(capsule).position === "static") capsule.style.position = "relative";
         if (getComputedStyle(capsule).overflow !== "visible") capsule.style.overflow = "visible";
         if (el.parentElement !== capsule) capsule.appendChild(el);
@@ -1865,12 +1801,11 @@
         const top = `${Math.max(0, Math.round(titleCenter - capRect.top))}px`;
         if (el.style.top !== top) el.style.top = top;
     }
-    // 倒计时挂到"我的类别"行：整卡宽 flex 容器 + margin-left:auto 贴右，不做像素测量，拉伸自适应。
     function categoryLineOf(row) {
         const label = directLabelOf(row, CATEGORY_LABEL_RE);
         let line = label && label.parentElement;
         if (!line) return null;
-        // Steam 会把该行包在更宽的同级 flex 容器里，向上爬到最宽一层，margin-left:auto 才能真正贴右。
+        // 爬到最宽的同级 flex 层，margin-left:auto 才能真正贴到卡片右侧
         for (let i = 0; i < 3; i++) {
             const up = line.parentElement;
             if (!up || up === row) break;
@@ -1884,7 +1819,18 @@
         const target = categoryLineOf(row);
         if (!target) return false;
         const line = target.line;
-        styleDiscountInline(el);
+        el.style.position = "static";
+        el.style.left = el.style.top = el.style.height = el.style.right = "";
+        el.style.transform = "";
+        el.style.display = "inline-flex";
+        el.style.alignItems = "center";
+        el.style.alignSelf = "center";
+        el.style.margin = "0 0 0 auto";
+        el.style.width = "max-content";
+        el.style.maxWidth = "55%";
+        el.style.overflow = "hidden";
+        el.style.whiteSpace = "nowrap";
+        el.style.flex = "0 0 auto";
         el.style.zIndex = "10";
         if (el.parentElement !== line) line.appendChild(el);
         el._shcCategoryLine = line;
@@ -1901,7 +1847,7 @@
                 if (!line || !line.isConnected || el.parentElement !== line) {
                     const row = el.closest("div.Panel");
                     if (row && !placeDiscountOnCategoryLine(el, row)) {
-                        if (el._shcMobileAnchor && el._shcMobileAnchor.capsule.isConnected) syncMobileDiscountTop(el);
+                        if (el._shcMobileAnchor) syncMobileDiscountTop(el);
                         else if (isMobileUI()) placeMobileDiscount(el, row);
                     }
                 }
@@ -1928,15 +1874,9 @@
         const panel = row && row.querySelector("div.Panel");
         const areas = panel && getComputedStyle(panel).gridTemplateAreas;
         if (!areas || areas === "none") return null;
-        // 卡片网格含 dragger/remove 等桌面专有区域时一律视为桌面端，防止他人愿望单被误判成移动端。
-        if (/\b(?:dragger|remove)\b/.test(areas)) return false;
         const purchaseRow = (areas.match(/"[^"]+"/g) || []).find(area => /\bpurchase\b/.test(area));
         if (!purchaseRow) return null;
         return (purchaseRow.match(/\bpurchase\b/g) || []).length > 1;
-    }
-    // 视口已判定为移动端时不能被行级网格否掉，否则同页会混用 compact / side 两套样式
-    function isMobilePriceLayout(row) {
-        return steamMobileLayout(row) === true || isMobileUI();
     }
     const DISCOUNT_PURCHASE_STYLES = [ "position", "paddingTop" ];
     function restoreDiscountPurchase(el) {
@@ -1950,20 +1890,14 @@
             wrap.host.style.flexWrap = wrap.value;
             delete el._shcCartWrap;
         }
-        const capsule = el._shcCapsuleStyle;
-        if (capsule) {
-            capsule.host.style.position = capsule.position;
-            capsule.host.style.overflow = capsule.overflow;
-            delete el._shcCapsuleStyle;
-        }
     }
     function removeDiscountTime(el) {
         restoreDiscountPurchase(el);
         el.remove();
     }
-    function copyDiscountTextStyle(target, source, properties) {
+    function copyDiscountTextStyle(target, source) {
         const style = getComputedStyle(source);
-        for (const property of properties || [ "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "color" ]) {
+        for (const property of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "color"]) {
             target.style[property] = style[property];
         }
         return style;
@@ -1979,7 +1913,9 @@
         const releaseLabel = directLabelOf(row, RELEASE_LABEL_RE);
         const releaseRow = releaseLabel && releaseLabel.parentElement;
         const categoryLabel = directLabelOf(row, CATEGORY_LABEL_RE);
-        const mobile = isMobilePriceLayout(row);
+        const steamMobile = steamMobileLayout(row);
+        // grid 检测会因懒渲染暂时失效；移动端视口不能被它否掉，否则排版来回跳
+        const mobile = steamMobile === true || isMobileUI();
         const priceHost = mobile ? row.querySelector(".shc-price") : null;
         const cartLabel = mobile ? directLabelOf(row, CART_LABEL_RE) : null;
         const cartControl = cartLabel && (cartLabel.closest("a,button") || cartLabel);
@@ -2025,18 +1961,29 @@
             paintDiscountTime(el);
             return;
         }
-        if (!mobile && placeDiscountInMidArea(el, row)) {
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
-            return;
-        }
         if (mobile) {
             if (placeMobileDiscount(el, row)) {
                 el.dataset.end = String(current.discountEndsAt);
                 paintDiscountTime(el);
                 return;
             }
-            // 行节点正被 Steam 重建时先隐藏，下一秒 tick 重试，避免退回购买格造成上下跳动。
+            // lower 横/竖 flex 不定，flex-end 保证贴右/底对齐
+            const lower = priceHost && priceHost.parentElement;
+            if (lower && /\blower\b/.test(getComputedStyle(lower).gridArea)) {
+                el.style.margin = "0 0 2px";
+                el.style.textAlign = "right";
+                el.style.overflow = "hidden";
+                el.style.textOverflow = "ellipsis";
+                el.style.alignSelf = "flex-end";
+                priceHost.style.alignSelf = "flex-end";
+                if (el.parentElement !== lower || el.nextElementSibling !== priceHost) lower.insertBefore(el, priceHost);
+                // 借用类别行落点记录，tick 见落点仍在就不重排
+                el._shcCategoryLine = lower;
+                el.dataset.end = String(current.discountEndsAt);
+                paintDiscountTime(el);
+                return;
+            }
+            // 行重建中读不到封面格：先隐藏，等下一秒 tick 重试，避免排版跳动
             el.style.display = "none";
             el.dataset.end = String(current.discountEndsAt);
             paintDiscountTime(el);
@@ -2125,7 +2072,7 @@
         const line = (cls, label, entry) => {
             if (!entry || !entry.price) return "";
             const cut = Number(entry.cut) > 0 ? `-${entry.cut}%` : "";
-            return `<span class="${cls}"><span class="shc-price-label">${label}</span>${formatPrice(entry.price.amount, entry.price.currency)}${cut ? ` <span class="shc-discount">${cut}</span>` : ""}</span>`;
+            return `<span class="${cls}">${label}${formatPrice(entry.price.amount, entry.price.currency)}${cut ? ` <span class="shc-discount">${cut}</span>` : ""}</span>`;
         };
         div.innerHTML = line("shc-mobile-lowline", T.lowest, info.lowest) + line("shc-mobile-currentline", T.current, info.current);
         return div;
@@ -2139,32 +2086,37 @@
         if (info.regionLocked) return "locked";
         return hasAnyPrice(info) ? "price" : "";
     }
+    // 重建期插入的兜底落点（grid 窄列/信息列末尾）在行就绪后必须重插，sig 缓存不能跳过修复
+    function misplacedPrice(el, row, link) {
+        if (el.classList.contains("side") || el.classList.contains("mobile-info")) return false;
+        if (!row.getBoundingClientRect().width) return false;
+        const host = el.parentElement;
+        if (!host) return false;
+        if (getComputedStyle(host).display.includes("grid") && el.getBoundingClientRect().width < 40) return true;
+        return rowHost(row, link) !== row && !!findPriceLeaf(row, false);
+    }
     function paintRow(row) {
         if (!row.isConnected) {
             visibleRows.delete(row);
             return;
         }
-        // display:none 的行测量为 0 会走错降级路径，跳过待可见后再画
-        if (!row.getClientRects().length) return;
         const link = rowLink(row);
         const r = link && keyOfHref(link.href);
         if (!r) return;
         const info = prices[r.key];
         syncRowDiscountTime(row, info);
         const state = rowState(info);
-        const mobile = isMobilePriceLayout(row);
-        if (!state || !mobile) {
-            row.querySelectorAll(".shc-mobile-price-card, .shc-mobile-price-card-4").forEach(card => card.classList.remove("shc-mobile-price-card", "shc-mobile-price-card-4"));
+        if (!state || !(steamMobileLayout(row) ?? isMobileUI())) {
+            row.querySelectorAll(".shc-mobile-price-card").forEach(card => card.classList.remove("shc-mobile-price-card"));
         }
         const existing = row.querySelector(".shc-price");
-        const clearLowerPin = el => { const p = el && el.parentElement; if (p && p.style.alignSelf === "start") p.style.alignSelf = ""; };
         if (!state) {
-            if (existing) { clearLowerPin(existing); existing.remove(); }
+            if (existing) existing.remove();
             return;
         }
-        const sig = `${state === "price" ? priceSignature(info) : state}${mobile ? "|m" : "|d"}`;
-        if (existing && existing.dataset.sig === sig && existing.dataset.layoutVersion === String(priceLayoutVersion)) return;
-        if (existing) { clearLowerPin(existing); existing.remove(); }
+        const sig = state === "price" ? priceSignature(info) : state;
+        if (existing && existing.dataset.sig === sig && existing.dataset.layoutVersion === String(priceLayoutVersion) && !misplacedPrice(existing, row, link)) return;
+        if (existing) existing.remove();
         insertPriceLine(row, link, info, state);
         syncRowDiscountTime(row, info);
     }
@@ -2257,7 +2209,7 @@
         let pointerStart = null;
         let tapped = false;
         const cancelTap = () => { tapped = false; };
-        // 短列表不一定产生 scroll，必须根据完整指针手势确认点击，而不是只监听按钮上的 touch。
+        // 短列表可能不产生 scroll，须按完整指针手势确认点击
         window.addEventListener("pointerdown", event => {
             tapped = event.isPrimary && event.button === 0 && div.contains(event.target);
             pointerStart = tapped ? { id: event.pointerId, x: event.clientX, y: event.clientY } : null;
@@ -2304,6 +2256,9 @@
         failCount.clear();
         expectedCount = 0;
         serverWishlistLoaded = false;
+        progressCompleted = false;
+        if (progressCompletionTimer) { clearTimeout(progressCompletionTimer); progressCompletionTimer = null; }
+        hideProgress();
         loadPriceCache();
         document.querySelectorAll(".shc-price").forEach(e => e.remove());
         document.querySelectorAll(".shc-release-discount-time").forEach(removeDiscountTime);
@@ -2314,7 +2269,6 @@
     let lastSteamMobile = null;
     const scheduleHarvest = debounce(() => {
         syncRows();
-        refreshExpected();
         paintVisibleRows();
         scheduleSummary();
     }, 250);
@@ -2326,12 +2280,6 @@
         lastMobile = mobile;
         lastSteamMobile = steamMobile;
         updateBulkCartButton();
-        // Steam 在 resize 后延迟重排网格且只改类名，观察器不触发；落定后再强制重画一遍，避免停留过渡混合样式。
-        clearTimeout(viewportSettleTimer);
-        viewportSettleTimer = setTimeout(() => {
-            priceLayoutVersion++;
-            paintVisibleRows();
-        }, 700);
         if (previous === null || mobile === previous && !steamChanged) return;
         const countdownRows = new Set();
         document.querySelectorAll(".shc-discount-time").forEach(el => {
@@ -2342,7 +2290,6 @@
         countdownRows.forEach(row => paintRow(row));
         paintVisibleRows();
     }
-    let viewportSettleTimer = null;
     const dismissedCartDialogs = new WeakSet;
     function dismissSteamCartDialogs() {
         document.querySelectorAll("dialog").forEach(dialog => {
@@ -2364,8 +2311,10 @@
         return changed.length > 0 && changed.every(isOwnNode);
     }
     function initWishlist(retry = 0) {
+        renderEarlyBar();
+        updateCollectionProgress();
         if (document.querySelectorAll(ROW_SELECTOR).length === 0) {
-            if (retry < 20) setTimeout(() => initWishlist(retry + 1), 500);
+            if (retry < 40) setTimeout(() => initWishlist(retry + 1), 250);
             return;
         }
         if (!countryControls) {
@@ -2405,11 +2354,13 @@
         .shc-cc-btn .caret { font-size: .68em; opacity: .6; }
         .shc-cc select { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0;
             border: 0; opacity: 0; appearance: none; -webkit-appearance: none; cursor: pointer; }
-        .shc-price { word-break: break-word; font-size: 11px; color: #ddd; margin-top: 5px; display: block; width: 100%; box-sizing: border-box; padding-left: 5px; }
+        .shc-price { word-break: break-word; font-size: 11px; color: #ddd; margin-top: 5px; display: block; width: 100%; box-sizing: border-box; padding-left: 5px;
+            letter-spacing: normal; text-transform: none; text-shadow: none; font-style: normal; }
         .shc-price .shc-mobile-lowline, .shc-price .shc-mobile-currentline { display: block; }
         .shc-price .shc-discount { color: #a5cb00; font-weight: bold; }
         .shc-release-discount-time { position: absolute; z-index: 1; display: flex;
-            align-items: center; white-space: nowrap; pointer-events: none; }
+            align-items: center; white-space: nowrap; pointer-events: none;
+            box-sizing: border-box; text-transform: none; text-shadow: none; }
         .shc-release-discount-time .shc-discount-label,
         .shc-release-discount-time .shc-discount-value { flex: none; }
         .shc-price.at-low { color: #4a9eff; font-weight: bold; }
@@ -2435,15 +2386,13 @@
         .shc-summary .shc-seg > .label, .shc-summary .shc-seg > .dim { white-space: nowrap; }
         .shc-summary .main, .shc-summary .cur, .shc-summary .shc-money { white-space: normal; word-break: break-all; }
         .shc-bulk-title-row { min-width: 0; flex: 1 1 auto; align-self: stretch; }
-        /* 原生按钮的左内边距归零，让首行文字与续行左对齐。 */
         .shc-summary button.shc-low-toggle { display: inline-flex; vertical-align: baseline;
             margin: 0; padding-block: 0; padding-left: 0; line-height: 24px; white-space: nowrap; font-weight: 600; font-size: 12px; }
         .shc-low-toggle:not(.Focusable) { display: inline-flex; align-items: center; gap: 4px;
             padding: 2px 5px 2px 0; border: 0; background: transparent; color: #fff; font: inherit; cursor: pointer; }
         .shc-low-toggle:not(.Focusable) > svg { width: 12px; height: 12px; }
         .shc-low-toggle:not(.Focusable)[aria-expanded="true"] { color: #1a9fff; text-decoration: underline; text-underline-offset: 4px; }
-        .shc-low-drawer-open { box-sizing: border-box; padding: 6px;
-            border-radius: 4px; background: rgba(23,29,37,.35); }
+        .shc-low-drawer-open { border-radius: 4px; background: rgba(23,29,37,.35); }
         .shc-low-drawer-enter { animation: shc-low-drawer-in .18s ease-out; }
         @keyframes shc-low-drawer-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
         #shc-bulk-cart { flex: 0 0 auto; box-sizing: border-box; min-height: 32px; margin-left: auto;
@@ -2475,13 +2424,9 @@
         #shc-wishlist-progress.loading .shc-mark svg { animation: shc-mark-spin 3.4s cubic-bezier(.42,0,.58,1) infinite; }
         @keyframes shc-mark-spin { from { transform: rotate(0); } to { transform: rotate(360deg); } }
 
-        /* 移动端规则走媒体查询而非 .shc-mobile 标记：Steam 水合/重渲染会重写 <html> class，
-           依赖标记会被抹掉，表现为移动端样式时好时坏 */
         @media (max-width: 720px), (pointer: coarse) and (max-width: 900px) {
             .shc-summary { margin: 4px 0 10px; padding: 6px clamp(8px, 1.4vw, 12px); }
-            .shc-low-drawer-open { padding: 4px; }
             #shc-bulk-cart { min-height: 30px; padding: 0 10px; font-size: 11px; }
-            /* 倒计时+地区按钮锁成一条不换行的右对齐 flex 行：按钮位置不随倒计时位数/汇总文字变化而跳动 */
             #shc-country-controls { display: flex; flex-wrap: nowrap; justify-content: flex-end;
                 align-items: center; flex: 0 0 auto; line-height: 22px; }
             #shc-country-controls > .shc-cc { flex: 0 0 auto; margin-left: 3px; height: 22px; }
@@ -2489,7 +2434,6 @@
             #shc-sale-countdown { flex: 0 1 auto; min-width: 0; overflow: hidden;
                 white-space: nowrap; text-overflow: ellipsis; font-size: 11px; word-spacing: -1.5px; }
             #shc-sale-countdown .shc-cd-date { display: none; }
-            /* 数字定宽（等宽数字+2ch 槽），分/时进位时倒计时总宽不变，按钮左缘保持不动 */
             #shc-sale-countdown .shc-cd-num { display: inline-block; min-width: 2ch;
                 text-align: right; font-variant-numeric: tabular-nums; }
             .shc-price.compact { margin-top: 2px; line-height: 1.35;
@@ -2497,21 +2441,20 @@
                 white-space: normal; overflow-wrap: anywhere; }
             .shc-release-discount-time { position: static; display: block;
                 width: auto; white-space: nowrap; }
-            .shc-mobile-price-card { grid-template-rows: 30px auto 28px 25px 42px 40px !important; }
-            /* 501~910px 的 4 行网格：只放宽 lower(第3行)/purchase(第4行) 并取消固定卡高，避免 6 行模板错配导致内容溢出 */
-            .shc-mobile-price-card-4 { height: unset !important; grid-template-rows: 32px 26px minmax(38px, auto) minmax(42px, auto) !important; }
-            /* 史低/当前同一行右端显示：不收缩、不换行，避免窄屏把「当前 ¥xx」挤到下一行 */
-            .shc-price.compact.mobile-info { flex: 0 0 auto; align-self: start; justify-self: end;
+            .shc-price .shc-release-discount-time { margin: 0 0 2px; }
+            .shc-mobile-price-card { grid-template-rows: 30px auto 28px 25px minmax(42px, auto) minmax(40px, auto); }
+            .shc-price.compact.mobile-info { flex: 0 1 auto; align-self: start; justify-self: end;
                 position: relative; top: -3.5px;
-                width: max-content; min-width: 0; margin: 0 0 0 8px; padding: 0;
-                font-size: 10px; line-height: 1.25; text-align: right; white-space: nowrap; }
-            /* lower 格已钉到行顶，价格行与发行日期行同高对齐 */
-            .shc-price.compact.mobile-info.in-lower { top: 0px; }
+                width: max-content; min-width: 0; max-width: 55%; margin: 0 0 0 8px; padding: 0;
+                font-size: 10px; line-height: 1.25; text-align: right; white-space: normal; overflow-wrap: anywhere; }
             .shc-price.compact.mobile-info .shc-mobile-lowline,
-            .shc-price.compact.mobile-info .shc-mobile-currentline { display: inline; white-space: nowrap; }
-            /* 生成内容的空格会被折叠掉，用外边距保证史低与当前之间约两个空格的间隔 */
-            .shc-price.compact.mobile-info .shc-mobile-currentline { margin-left: 1em; }
+            .shc-price.compact.mobile-info .shc-mobile-currentline { display: inline; }
+            .shc-price.compact.mobile-info .shc-mobile-currentline { margin-left: 3px; }
+            .shc-price.compact.mobile-info .shc-discount { display: none; }
         }
     `);
+    const wishlistItemsPromise = fetchWishlistItems().catch(() => null);
+    ensureRates();
+    refreshSale();
     initWishlist();
 })();
