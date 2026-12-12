@@ -11,9 +11,10 @@
 <a href="https://github.com/beerleexc"><img src="https://img.shields.io/badge/Author-beerleexc-blue.svg"></a>
 <a href="https://github.com/beerleexc/Steam-Wishlist-Enhancer/releases"><img src="https://img.shields.io/github/v/release/beerleexc/Steam-Wishlist-Enhancer?color=green"></a>
 <a href="https://github.com/beerleexc/Steam-Wishlist-Enhancer/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange.svg"></a>
-<a href="https://github.com/beerleexc/Steam-Wishlist-Enhancer/blob/main/README.EN.md"><img src="https://img.shields.io/badge/document-English-red.svg"></a>
 <a href="https://github.com/beerleexc/Steam-Wishlist-Enhancer/blob/main/README.md"><img src="https://img.shields.io/badge/Windows-MacOS-navy.svg"></a>
 <a href="https://github.com/beerleexc/Steam-Wishlist-Enhancer/blob/main/README.md"><img src="https://img.shields.io/badge/Android-IOS-deeppink.svg"></a>
+
+**简体中文 | [English](./README.EN.md)**
 </div>
 
 > [!NOTE]
@@ -70,6 +71,7 @@
 <a id="效果展示"></a>
 # 📸 [效果展示](#目录导航)
 
+<div align="center">
 ## 功能概览
 ![折扣倒计时](assets/CleanShot_11.47.14.png)
 
@@ -117,6 +119,9 @@
 * 开启脚本会会自动跳过 steam 的加入购物车成功提示的弹窗。
 
 <a id="使用与安装"></a>
+
+</div>
+
 # 📥 [使用与安装](#目录导航)
 > [!TIP]
 > **脚本管理器安装：**
