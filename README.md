@@ -1,6 +1,6 @@
 <div align="center">
   <h1>
-    <img src="assets/icon.svg" width="32" height="32" 
+    <img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/icon.svg" width="32" height="32" 
          />
     Steam Wishlist Enhancer
   </h1>
@@ -79,18 +79,18 @@
 # 📸 [效果展示](#目录导航)
   
 ## 功能概览
-![折扣倒计时](assets/CleanShot_11.47.14.png)
+![折扣倒计时](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_11.47.14.png)
 
 <p align="center">
-<img src="assets/CleanShot_12.24.48.png" width="74%">
-<img src="assets/IMG_3784.jpg" width="25%">
+<img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_12.24.48.png" width="74%">
+<img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/IMG_3784.jpg" width="25%">
 </p>
 
 * 自动加载愿望单游戏，显示当前价格、历史史低价；
 * 顶部汇总条显示愿望单史低合计、当前合计、等史低可省金额，以及史低中 / 新史低 / 无数据项数，并折算人民币参考值。
 
 ## 国家切换
-<img src="assets/IMG_3782.jpg" width="100%">
+<img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/IMG_3782.jpg" width="100%">
 
 * 页面顶部汇总栏有地区下拉选择器，可切换国家。切换后会重新拉取对应地区价格。
 
@@ -98,25 +98,25 @@
 
 ## 返回顶部按钮 
 <p align="center">
-<img src="assets/CleanShot_14.40.46.png" width="100%">
+<img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_14.40.46.png" width="100%">
 </p>
 
 * 按钮会显示愿望单的已加载成功的项目数量，点击可返回愿望单顶部。
 
 ## 折扣倒计时
 - 为购物车和愿望单添加游戏折扣截止时间提醒。
-![折扣倒计时](assets/CleanShot_00.21.14.png)
+![折扣倒计时](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_00.21.14.png)
 
 <a id="只看史低"></a>
 ## 只看史低
-![只看史低](assets/CleanShot_11.45.20.png)
+![只看史低](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_11.45.20.png)
 
 * 点击切换愿望单价格处于史低的游戏，此时汇总栏只统计史低页的游戏价格。
 * 在此页面点击全部加购按钮，只加购史低页的游戏。
 
 <a id="一键加购"></a>
 ## 一键加购
-![全部加购](assets/CleanShot_12.00.26.png)
+![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_12.00.26.png)
 * 可以一键加购整个愿望单的项目，当开启“只看史低”时，仅把史低游戏加入购物车。
 * 开启脚本会会自动跳过 steam 的加入购物车成功提示的弹窗。
 
@@ -222,20 +222,9 @@ AugmentedSteam Api 地区若拿不到史低，会用小黑盒Api 兜底；小黑
 **喜欢的话就点个⭐Star 吧(°∀°)ﾉ**
 **或者也可以考虑捐助支持一下哦(｀・ω・´)**
 <p align="center">
-<img src="assets/WeChat.JPG" width="48%">
-<img src="assets/AliPay.PNG" width="48%">
+<img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/WeChat.JPG" width="48%">
+<img src="https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/AliPay.PNG" width="48%">
 </p>
 
 作者：**beerlee**  
 版本：**1.8.3**
-
-
-
-
-
-
-
-
-
-
-
