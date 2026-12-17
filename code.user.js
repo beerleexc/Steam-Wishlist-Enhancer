@@ -4,7 +4,7 @@
 // @description 在 Steam 愿望单和购物车页面，直接查看多地区价格、历史最低价、金额合计与促销倒计时的油猴脚本。
 // @author      beerlee
 // @license     MIT
-// @version     2.0
+// @version     2.01
 // @include     *://store.steampowered.com/wishlist/*
 // @include     *://store.steampowered.com/cart*
 // @icon        https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/refs/heads/main/assets/icon.svg
@@ -43,10 +43,10 @@
             winter: "❄️ 冬季特卖", spring: "🌱 春季特卖", summer: "☀️ 夏季特卖", autumn: "🍂 秋季特卖",
             empty: "📊 愿望单为空", ratesMissing: "⚠ 汇率获取失败，暂无法折算人民币",
             lowTotal: "史低合计", currentTotal: "当前合计", lowest: "史低", current: "当前", newLow: "新史低", oldLow: "原史低", regionLocked: "锁区", lowFailed: "史低获取失败",
-            saveAtLow: value => `等史低可省 ${value}`, atLow: n => `${n} 项史低中`, atNewLow: n => `${n} 项新史低`,
+            saveAtLow: value => `等史低可省 ${value}`, saveNow: value => `可省 ${value}`, atLow: n => `${n} 项史低中`, atNewLow: n => `${n} 项新史低`,
             showLow: "展开史低游戏", hideLow: "收起史低游戏",
             includes: value => `含 ${value} 报价`, noData: n => `${n} 项无数据`,
-            loadingWishlist: "正在加载愿望单…",
+            loadingWishlist: "正在加载愿望单",
             checked: (m, n) => `已加载 ${m}/${n}`, loaded: "加载完成",
             backToTop: "返回顶部", backToTopTitle: "点击返回页面顶部",
             bulkAdd: "全部加购", bulkPreparing: "正在准备…", bulkAdding: n => `正在加购 ${n} 项…`,
@@ -64,7 +64,7 @@
             winter: "❄️ Winter Sale", spring: "🌱 Spring Sale", summer: "☀️ Summer Sale", autumn: "🍂 Autumn Sale",
             empty: "📊 Wishlist is empty", ratesMissing: "⚠ Exchange rates unavailable; CNY conversion is disabled",
             lowTotal: "Historical low total", currentTotal: "Current total", lowest: "Low ", current: "Current ", newLow: "New low", oldLow: "All-time low", regionLocked: "Region locked", lowFailed: "Historical low unavailable",
-            saveAtLow: value => `Save ${value} at historical lows`, atLow: n => `${n} at historical low`, atNewLow: n => `${n} at new low`,
+            saveAtLow: value => `Save ${value} at historical lows`, saveNow: value => `Save ${value}`, atLow: n => `${n} at historical low`, atNewLow: n => `${n} at new low`,
             showLow: "Show historical-low games", hideLow: "Hide historical-low drawer",
             includes: value => `Includes ${value} prices`, noData: n => `No data for ${n} ${n === 1 ? "item" : "items"}`,
             loadingWishlist: "Loading wishlist…",
@@ -2336,20 +2336,24 @@
     }
     let sumCache = null;
     function summarize() {
-        const sig = `${dataVersion}|${wishlistIds.size}|${fetchedKeys.size}|${fxRev}|${fxLive || fxStale ? 1 : 0}${fxTried ? 1 : 0}`;
+        const lowView = !!lowOnly;
+        const sig = `${dataVersion}|${wishlistIds.size}|${fetchedKeys.size}|${fxRev}|${fxLive || fxStale ? 1 : 0}${fxTried ? 1 : 0}|${lowView ? 1 : 0}`;
         if (sumCache && sumCache.sig === sig) return sumCache.value;
         let counted = 0, noLow = 0, atLow = 0, newLow = 0, missing = 0;
-        let lowSum = 0, curSum = 0, saveSum = 0;
+        let lowSum = 0, curSum = 0, saveSum = 0, lowViewSave = 0;
         const currencies = new Set;
         const lowNative = {}, curNative = {};
         wishlistIds.forEach((_, key) => {
             const info = prices[key];
             if (info && info.noPrice) return;
+            const isLow = !!(info && isAtHistoricalLow(info.lowest, info.current));
+            if (isLow) atLow++;
+            // 「只看史低」时汇总只统计处于史低的游戏，与抽屉显示口径一致
+            if (lowView && !isLow) return;
             const lp = info && info.lowest && info.lowest.price;
             const cp = info && info.current && info.current.price;
             if (lp && lp.currency) currencies.add(lp.currency);
             if (cp && cp.currency) currencies.add(cp.currency);
-            if (info && isAtHistoricalLow(info.lowest, info.current)) atLow++;
             if (info && info.newLow && !isNoDiscountGame(info)) newLow++;
             if (lp && Number.isFinite(lp.amount)) lowNative[lp.currency] = (lowNative[lp.currency] || 0) + lp.amount;
             const curPrice = cp || lp;
@@ -2369,6 +2373,14 @@
             } else {
                 curSum += lowCNY;
             }
+            // 史低页「可省」：相对原价（regularCents）按史低价买省下的钱，与「史低合计」同源
+            if (isLow && cp && cp.currency) {
+                const reg = Number(info && info.current && info.current.regularCents);
+                if (reg > 0) {
+                    const regCNY = toBaseCNY(reg / 100, cp.currency);
+                    if (regCNY != null && lowCNY != null) lowViewSave += Math.max(0, regCNY - lowCNY);
+                }
+            }
         });
         const value = {
             total: wishlistIds.size,
@@ -2382,6 +2394,7 @@
             lowSum: lowSum,
             curSum: curSum,
             save: saveSum,
+            lowViewSave: lowViewSave,
             currencies: [ ...currencies ],
             lowNative: lowNative,
             curNative: curNative
@@ -4546,10 +4559,15 @@
             return keys.length === 1 ? formatPrice(map[keys[0]], keys[0]) + T.native(formatCNY(cny)) : formatCNY(cny);
         };
         const seg = html => `<span class="shc-seg">${html}</span>`;
-        const parts = [ seg(`<span class="label">${T.lowTotal}</span> <span class="main">${noLowAtAll ? "—" : totalText(s.lowSum, s.lowNative)}</span>`) , seg(`<span class="dim">${T.currentTotal}</span> <span class="cur">${totalText(s.curSum, s.curNative)}</span>`) ];
-
-        if (s.newLow > 0) parts.unshift(`<span class="newlow">${T.atNewLow(s.newLow)}</span>`);
-        if (s.save > .005) parts.push(`<span class="save">${T.saveAtLow(`<span class="shc-money">${formatCNY(s.save)}</span>`)}</span>`);
+        const parts = [];
+        if (s.newLow > 0) parts.push(`<span class="newlow">${T.atNewLow(s.newLow)}</span>`);
+        parts.push(seg(`<span class="label">${T.lowTotal}</span> <span class="main">${noLowAtAll ? "—" : totalText(s.lowSum, s.lowNative)}</span>`));
+        if (!lowOnly) parts.push(seg(`<span class="dim">${T.currentTotal}</span> <span class="cur">${totalText(s.curSum, s.curNative)}</span>`));
+        const saveVal = lowOnly ? s.lowViewSave : s.save;
+        const saveHtml = lowOnly
+            ? T.saveNow(`<span class="shc-money">${formatCNY(s.lowViewSave)}</span>`)
+            : T.saveAtLow(`<span class="shc-money">${formatCNY(s.save)}</span>`);
+        if (lowOnly || saveVal > .005) parts.push(`<span class="save">${saveHtml}</span>`);
         const nonCNY = s.currencies.filter(c => c !== "CNY");
         if (nonCNY.length && s.currencies.length > 1) parts.push(`<span class="dim">${T.includes(nonCNY.join("/"))}</span>`);
         if (s.ratesMissing) parts.push(`<span class="warn">${T.ratesMissing}</span>`);
@@ -6857,7 +6875,7 @@
                 () => {
                     const n = clearDataCache();
                     const msg = IS_ZH
-                        ? `已清除 ${n} 项缓存。请刷新页面重新获取数据。`
+                        ? `已清除 ${n} 项缓存（地区与限流状态已保留）。请刷新页面重新获取数据。`
                         : `Cleared ${n} cache entries (region & rate-limit state kept). Please reload the page.`;
                     try { alert(msg); } catch (_) { console.info("[SHC] " + msg); }
                 }
