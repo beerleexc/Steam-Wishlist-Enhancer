@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Steam Wishlist Enhancer
 // @namespace   https://github.com/beerleexc
-// @description 用来在steam愿望单里直接查看多地区价格、历史最低价、愿望单游戏金额总和，史低价格总和的脚本。 Regional prices, historical lows, totals, and seasonal sale countdowns for Steam wishlists
+// @description 在 Steam 愿望单和购物车页面，直接查看多地区价格、历史最低价、金额合计与促销倒计时的油猴脚本。
 // @author      beerlee
 // @license     MIT
-// @version     1.9.1
+// @version     2.0
 // @include     *://store.steampowered.com/wishlist/*
 // @include     *://store.steampowered.com/cart*
 // @icon        https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/refs/heads/main/assets/icon.svg
@@ -14,6 +14,7 @@
 // @grant       GM_getValue
 // @grant       GM_deleteValue
 // @grant       GM_listValues
+// @grant       GM_registerMenuCommand
 // @connect     api.augmentedsteam.com
 // @connect     api.steampowered.com
 // @connect     api.xiaoheihe.cn
@@ -31,7 +32,7 @@
     if (shcDocEl) {
         if (shcDocEl.dataset.shcWishlistActive) return;
         shcDocEl.dataset.shcWishlistActive = "1";
-        shcDocEl.dataset.shcVersion = "1.9.82";
+        shcDocEl.dataset.shcVersion = "2.0";
     }
 
     const UI_LANGUAGE = ((document.documentElement && document.documentElement.lang) || navigator.language || "zh-CN").toLowerCase();
@@ -41,7 +42,7 @@
             switchRegion: "切换查询地区", networkError: "网络错误", requestTimeout: "请求超时",
             winter: "❄️ 冬季特卖", spring: "🌱 春季特卖", summer: "☀️ 夏季特卖", autumn: "🍂 秋季特卖",
             empty: "📊 愿望单为空", ratesMissing: "⚠ 汇率获取失败，暂无法折算人民币",
-            lowTotal: "史低合计", currentTotal: "当前合计", lowest: "史低", current: "当前", newLow: "新史低", oldLow: "原史低", regionLocked: "锁区",
+            lowTotal: "史低合计", currentTotal: "当前合计", lowest: "史低", current: "当前", newLow: "新史低", oldLow: "原史低", regionLocked: "锁区", lowFailed: "史低获取失败",
             saveAtLow: value => `等史低可省 ${value}`, atLow: n => `${n} 项史低中`, atNewLow: n => `${n} 项新史低`,
             showLow: "展开史低游戏", hideLow: "收起史低游戏",
             includes: value => `含 ${value} 报价`, noData: n => `${n} 项无数据`,
@@ -62,7 +63,7 @@
             switchRegion: "Switch region", networkError: "Network error", requestTimeout: "Request timed out",
             winter: "❄️ Winter Sale", spring: "🌱 Spring Sale", summer: "☀️ Summer Sale", autumn: "🍂 Autumn Sale",
             empty: "📊 Wishlist is empty", ratesMissing: "⚠ Exchange rates unavailable; CNY conversion is disabled",
-            lowTotal: "Historical low total", currentTotal: "Current total", lowest: "Low ", current: "Current ", newLow: "New low", oldLow: "All-time low", regionLocked: "Region locked",
+            lowTotal: "Historical low total", currentTotal: "Current total", lowest: "Low ", current: "Current ", newLow: "New low", oldLow: "All-time low", regionLocked: "Region locked", lowFailed: "Historical low unavailable",
             saveAtLow: value => `Save ${value} at historical lows`, atLow: n => `${n} at historical low`, atNewLow: n => `${n} at new low`,
             showLow: "Show historical-low games", hideLow: "Hide historical-low drawer",
             includes: value => `Includes ${value} prices`, noData: n => `No data for ${n} ${n === 1 ? "item" : "items"}`,
@@ -80,28 +81,12 @@
             saleTitle: (sale, start, end) => `${sale.label} | PT: ${formatSaleDate(start)} — ${formatSaleDate(end)} | Local: ${new Date(start).toLocaleString("en-US")} — ${new Date(end).toLocaleString("en-US")}`
         }
     }[IS_ZH ? "zh" : "en"];
-    const ZERO_DECIMAL = new Set([ "JPY", "IDR" ]);
-
-    const ZERO_DECIMAL_WIDE = new Set([ ...ZERO_DECIMAL, "KRW", "VND", "CLP", "COP", "HUF", "TWD", "UAH", "KZT" ]);
+    const ZERO_DECIMAL = new Set([ "JPY", "IDR", "KRW", "VND", "CLP", "COP", "HUF", "TWD", "UAH", "KZT" ]);
     const XHH_HISTORY = "https://api.xiaoheihe.cn/game/get_game_prices/history/v2";
-    const NEW_LOW_WINDOW = 7 * 24 * 60 * 60 * 1e3;
 
     const NEW_LOW_ORIGIN_TOL = 2 * 24 * 60 * 60 * 1e3;
 
     const DISCOUNT_MAX_SPAN = 21 * 24 * 60 * 60 * 1e3;
-
-    const TRANSPORT_KEY = "steamHistoryTransport";
-    // 可选反代前缀：把史低接口转发到 Steam 页面 CSP 允许的域名下（客户端里唯一可行的通道）。
-    // 例："https://store.steampowered.com/low" → 脚本会请求 <前缀>/as/prices/v2、<前缀>/xhh/game/...
-    // 反代需按 /as、/xhh 前缀分别转发到 api.augmentedsteam.com、api.xiaoheihe.cn，并补上
-    // Access-Control-Allow-Origin（页面 fetch 用 credentials: omit，ACAO:* 即可）。
-    const PROXY_KEY = "steamHistoryProxy";
-    let proxyBase = "";
-    let proxyNoted = false;
-    try { proxyBase = String(GM_getValue(PROXY_KEY, "") || "").trim().replace(/\/+$/, ""); } catch (_) {}
-    const TRANSPORT_LABEL = { "gm-xhr": "GM_xhr(XHR)", "gm-anon": "GM_xhr(匿名fetch)", "fetch": "页面fetch" };
-    let transportPref = "gm-xhr";
-    try { const savedT = String(GM_getValue(TRANSPORT_KEY, "") || ""); if (TRANSPORT_LABEL[savedT]) transportPref = savedT; } catch (_) {}
 
     const netLog = [];
     function netNote(msg) {
@@ -113,7 +98,6 @@
         try {
             const root = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
             root.__shcNetLog = netLog;
-            root.__shcTransport = () => transportPref;
         } catch (_) {}
     }
     const escAttr = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -123,8 +107,6 @@
         err.shcStatus = status || 0;
         return err;
     }
-    // GM_xmlhttpRequest 的 responseHeaders 是原始 "Key: Value\r\n" 串；小黑盒按官方文档返回
-    // X-RateLimit-* 头，需要统一小写 key 读出来做精准限速（见 xhhNoteHeaders）。
     function parseRawHeaders(raw) {
         const out = {};
         String(raw || "").split(/\r?\n/).forEach(line => {
@@ -136,7 +118,7 @@
         });
         return out;
     }
-    function gmTransport(req, anonymous) {
+    function gmTransport(req) {
         return new Promise((resolve, reject) => {
             if (typeof GM_xmlhttpRequest !== "function") { reject(reqError("transport", "GM_xmlhttpRequest 不可用")); return; }
             let settled = false, handle = null, timer = null;
@@ -146,7 +128,6 @@
                 if (timer) clearTimeout(timer);
                 fn(val);
             };
-            // 看门狗：不依赖脚本管理器自己的 timeout（SW 挂起时那个回调可能永远不来）
             timer = setTimeout(() => {
                 try { handle && typeof handle.abort === "function" && handle.abort(); } catch (_) {}
                 done(reject, reqError("transport", T.requestTimeout));
@@ -158,10 +139,8 @@
                     headers: req.headers,
                     data: req.body,
                     timeout: req.timeout,
-                    anonymous: anonymous,
                     onload: r => {
                         const status = Number(r && r.status) || 0;
-                        // 无论成功与否都先把响应头交出去：429/403 的 Retry-After 比状态码更有用
                         if (typeof req.onHeaders === "function") {
                             try { req.onHeaders(parseRawHeaders(r && r.responseHeaders)); } catch (_) {}
                         }
@@ -177,89 +156,14 @@
             }
         });
     }
-    // 页面上下文 fetch（最后兜底）：credentials: omit 才有资格匹配 `Access-Control-Allow-Origin: *`。
-    // 仅对声明了 CORS 的源有效（AugmentedSteam / Steam 官方接口），小黑盒不走这条。
-    function pageFetchTransport(req) {
-        return new Promise((resolve, reject) => {
-            let f = null;
-            try {
-                const w = typeof unsafeWindow !== "undefined" && unsafeWindow ? unsafeWindow : window;
-                if (w && typeof w.fetch === "function") f = w.fetch.bind(w);
-            } catch (_) {}
-            if (!f) { reject(reqError("transport", "fetch 不可用")); return; }
-            const init = { method: req.method, headers: req.headers, credentials: "omit", mode: "cors", cache: "no-store" };
-            if (req.body !== undefined && req.method !== "GET" && req.method !== "HEAD") init.body = req.body;
-            let ctrl = null, timer = null, settled = false;
-            const done = (fn, val) => {
-                if (settled) return;
-                settled = true;
-                if (timer) clearTimeout(timer);
-                fn(val);
-            };
-            try { if (typeof AbortController === "function") { ctrl = new AbortController(); init.signal = ctrl.signal; } } catch (_) {}
-            timer = setTimeout(() => {
-                try { ctrl && ctrl.abort(); } catch (_) {}
-                done(reject, reqError("transport", T.requestTimeout));
-            }, req.timeout);
-            f(req.url, init).then(res => {
-                const status = res.status;
-                if (typeof req.onHeaders === "function") {
-                    try {
-                        const hdrs = {};
-                        if (res.headers && typeof res.headers.forEach === "function") res.headers.forEach((v, k) => { hdrs[String(k).toLowerCase()] = v; });
-                        else if (res.headers && typeof res.headers.get === "function") [ "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-reset-after", "retry-after" ].forEach(k => { const v = res.headers.get(k); if (v != null) hdrs[k] = v; });
-                        req.onHeaders(hdrs);
-                    } catch (_) {}
-                }
-                if (status >= 200 && status < 400) {
-                    res.text().then(text => done(resolve, text), e => done(reject, reqError("transport", String(e && e.message || e))));
-                } else done(reject, reqError("http", `HTTP ${status}`, status));
-            }, e => done(reject, reqError("transport", String(e && e.message || e))));
-        });
-    }
     function request(opts) {
         const method = String(opts.method || "GET").toUpperCase();
         const body = opts.data === undefined ? undefined : (typeof opts.data === "string" ? opts.data : JSON.stringify(opts.data));
         const req = { method, url: opts.url, headers: opts.headers || {}, body, timeout: opts.timeout || 2e4, onHeaders: opts.onHeaders };
-        // 小黑盒接口没有任何 CORS 响应头，页面 fetch 必然读不到返回体，跳过以免多打一次接口
-        const all = [ "gm-xhr", "gm-anon" ];
-        if (!/api\.xiaoheihe\.cn/.test(req.url)) all.push("fetch");
-        const order = all.indexOf(transportPref) >= 0 ? [ transportPref, ...all.filter(n => n !== transportPref) ] : all;
-
-        const realUrl = req.url;
-        if (proxyBase) {
-            try {
-                const u = new URL(realUrl);
-                if (u.host === "api.augmentedsteam.com") req.url = proxyBase + "/as" + u.pathname + u.search;
-                else if (u.host === "api.xiaoheihe.cn") req.url = proxyBase + "/xhh" + u.pathname + u.search;
-                if (req.url !== realUrl && !proxyNoted) {
-                    proxyNoted = true;
-                    netNote(`史低接口走反代：${proxyBase}（/as → AugmentedSteam，/xhh → 小黑盒）`);
-                }
-            } catch (_) {}
-        }
-        const attempt = (name, i) => {
-            const p = name === "fetch" ? pageFetchTransport(req) : gmTransport(req, name === "gm-anon");
-            return p.then(text => {
-                if (name !== transportPref) {
-                    netNote(`请求通道切换为 ${TRANSPORT_LABEL[name]}${transportPref ? "（原 " + TRANSPORT_LABEL[transportPref] + "）" : ""}`);
-                    transportPref = name;
-                    try { GM_setValue(TRANSPORT_KEY, name); } catch (_) {}
-                }
-                return text;
-            }, err => {
-                const kind = err && err.shcKind || "transport";
-                // 只有「通道没跑通」才换下一条；服务端已经回话（如小黑盒 403 限流）就原样抛回去，
-                // 绝不能换个通道再打一次 —— 那等于把被限流的请求翻倍重试。
-                if (kind === "transport" && i + 1 < order.length) {
-                    netNote(`${TRANSPORT_LABEL[name]} 失败（${err.message}），改试 ${TRANSPORT_LABEL[order[i + 1]]}：${req.url.split("?")[0]}`);
-                    return attempt(order[i + 1], i + 1);
-                }
-                netNote(`请求失败（${TRANSPORT_LABEL[name]}，${err.message}）：${realUrl.split("?")[0]}`);
-                throw err;
-            });
-        };
-        return attempt(order[0], 0);
+        return gmTransport(req).catch(err => {
+            netNote(`请求失败（${err && err.message}）：${req.url.split("?")[0]}`);
+            throw err;
+        });
     }
     function getJSON(opts) {
         return request(opts).then(text => JSON.parse(text));
@@ -269,10 +173,6 @@
             method: "POST",
             url: url,
             data: data,
-            // 用 text/plain 而不是 application/json：body 仍是 JSON 字符串，服务端照样解析，
-            // 但 text/plain 属于 CORS 简单请求，不会触发 OPTIONS 预检 —— AugmentedSteam 的预检响应
-            // 缺少 access-control-allow-headers: content-type，在 Steam 客户端内核浏览器（页面侧 fetch）
-            // 里预检会失败，导致史低全部拿不到。改 text/plain 后无需代理即可正常跨源读取。
             headers: { "Content-Type": "text/plain", ...headers },
             ...(opts || {})
         });
@@ -290,55 +190,67 @@
             .filter(start => Number.isInteger(start) && start > 0 && start <= 4294967295);
         return starts.length ? Math.max(...starts) * 1000 : null;
     }
+    function lowTolOf(low) { return low && low.approx ? 1 : .01; }
+
     function isAtHistoricalLow(lowest, current) {
         const lp = lowest && lowest.price;
         const cp = current && current.price;
         if (!lp || !cp || lp.currency !== cp.currency) return false;
-        return cp.amount <= lp.amount + (lowest.approx ? 1 : .01);
+        return cp.amount <= lp.amount + lowTolOf(lowest);
     }
 
     function isCurrentBelowLowest(info) {
         const lo = info && info.lowest && info.lowest.price;
         const cp = info && info.current && info.current.price;
         if (!lo || !cp || lo.currency !== cp.currency) return false;
-        return cp.amount < lo.amount - (info.lowest.approx ? 1 : .01);
+        return cp.amount < lo.amount - lowTolOf(info.lowest);
     }
-    // 预购 / 从未打过折：现价、史低、原史低三处都没有任何折扣，
-    // 这类游戏不存在「刷出新低」这回事 —— 标签统一走「史低/当前」+ 绿色，
-    // 不能套「新史低」蓝色（那会误导成「刚刷出新低」）。
     function isNoDiscountGame(info) {
         if (!info) return false;
         if (info.current && info.current.preorder) return true;
-        return [ info.current, info.lowest, info.prevLow ].every(e => !(Number(e && e.cut) > 0));
+        if (!isAtHistoricalLow(info.lowest, info.current) || isCurrentBelowLowest(info)) return false;
+        return [ info.current, info.lowest, prevLowOf(info) ].every(e => !(Number(e && e.cut) > 0));
+    }
+    // ── 新史低硬判定：小黑盒 count + pastMin ──
+    function newLowByCount(info, tol) {
+        const cp = info && info.current && info.current.price;
+        if (!cp) return null;
+        const bound = metaBoundOf(info);
+        const count = Number(info && info.xhhCount);
+        const hasCount = bound && Number.isInteger(count) && count >= 1;
+        const past = info && info.xhhPastMin && info.xhhPastMin.price;
+        const hasPast = bound && !!(past && past.currency === cp.currency && Number.isFinite(past.amount));
+        if (!hasCount && !hasPast) return null;
+        if (hasCount) {
+            if (count >= 2) return false;
+            if (hasPast && past.amount <= cp.amount + tol) return false;
+            return true;
+        }
+        return cp.amount < past.amount - tol;
     }
     function markNewLow(info) {
         const lo = info && info.lowest && info.lowest.price;
         const cp = info && info.current && info.current.price;
         if (!lo || !cp || lo.currency !== cp.currency) return false;
-        const tol = lo.approx ? 1 : .01;
+        const tol = lowTolOf(lo);
         if (cp.amount < lo.amount - tol) return true;
-
         if (cp.amount > lo.amount + tol) return false;
-        const current = info.current || {};
-        const origin = Number(info.lowOriginAt);
-        if (Number.isFinite(origin) && origin > 0) {
-            const start = Number(current.discountStartsAt) || Number(info.currentSeenAt);
-            if (Number.isFinite(start) && start > 0) {
-                return origin >= start - NEW_LOW_ORIGIN_TOL;
-            }
-
-            const end = Number(current.discountEndsAt);
-            if (Number.isFinite(end) && end > 0) {
-                return origin >= end - DISCOUNT_MAX_SPAN;
-            }
-        }
-
-        const loAt = info.lowAt;
-        if (info.lowAtReal && Number.isFinite(loAt)) {
-            const age = Date.now() - loAt;
-            if (age >= 0 && age <= NEW_LOW_WINDOW) return true;
-        }
+        const byCount = newLowByCount(info, tol);
+        if (byCount !== null) return byCount;
+        if (typeof info.xhhNewLow === "boolean" && metaBoundOf(info)) return info.xhhNewLow;
+        const byTime = newLowByTime(info);
+        if (byTime !== null) return byTime;
         return false;
+    }
+    function newLowByTime(info) {
+        const origin = Number(info && info.lowOriginAt);
+        if (!(origin > 0)) return null;
+        const current = (info && info.current) || {};
+        const start = Number(current.discountStartsAt) || Number(info.currentSeenAt);
+        if (start > 0) return origin >= start - NEW_LOW_ORIGIN_TOL;
+        const end = Number(current.discountEndsAt);
+        if (end > 0) return origin >= end - DISCOUNT_MAX_SPAN;
+        return null;
     }
 
     const CACHE_SCHEMA = "v12";
@@ -353,7 +265,7 @@
     };
     const CACHE_ROW_CAP = 800;
 
-    const CACHE_KEEP_KEYS = new Set([ "steamHistoryCountry", "steamHistoryPricesSplit", "steamHistoryXhhCooldown", "steamHistoryXhhBudget" ]);
+    const CACHE_KEEP_KEYS = new Set([ "steamHistoryCountry", "steamHistoryPricesSplit", "steamHistoryXhhCooldown", "steamHistoryXhhBudget", "steamHistoryAugCooldown", "steamHistoryAugBudget" ]);
     function cacheRaw(key) {
         try { return GM_getValue(key, null); } catch (_) { return null; }
     }
@@ -362,6 +274,22 @@
     }
     function cacheList() {
         try { return GM_listValues() || []; } catch (_) { return []; }
+    }
+
+    // 清缓存后禁止把内存旧数据写回存储（直到页面刷新、标志重置）
+    let cacheWiped = false;
+    // 清除数据缓存：删除所有非白名单键（价格/史低/汇率/特卖/标签/行数据/购物车史低），保留地区记忆、迁移标记与限流冷却（CACHE_KEEP_KEYS）
+    function clearDataCache() {
+        cacheWiped = true;
+        let removed = 0;
+        try {
+            for (const key of cacheList()) {
+                if (CACHE_KEEP_KEYS.has(key)) continue;
+                cacheDrop(key);
+                removed++;
+            }
+        } catch (_) {}
+        return removed;
     }
 
     function pruneBucket(value, ttl, stampOf, cap) {
@@ -428,7 +356,7 @@
         const run = () => {
             if (Date.now() - lastSweepAt < 60e3) return;
             lastSweepAt = Date.now();
-            try { sweepStorage(); } catch (_) { /* 清缓存失败不能连累主流程 */ }
+            try { sweepStorage(); } catch (_) { }
         };
 
         setTimeout(() => {
@@ -441,41 +369,45 @@
         });
     }
     scheduleCacheSweep();
-    // ─────────────────────────── 共享基础结束 ───────────────────────────
+
+    const SHC_PRICE_BASE_CSS = `
+        :root { --shc-low-new: #4a9eff; --shc-low-flat: #a5cb00; }
+        .shc-price { word-break: break-word; font-size: 11px; color: #ddd; margin-top: 5px; display: block; width: 100%; box-sizing: border-box; padding-left: 5px;
+            letter-spacing: normal; text-transform: none; text-shadow: none; font-style: normal; }
+        .shc-price .shc-mobile-lowline, .shc-price .shc-mobile-currentline { display: block; }
+        .shc-price .shc-discount { color: #a5cb00; font-weight: bold; }
+        .shc-price.at-low { color: var(--shc-low-new); font-weight: bold; }
+        .shc-price.at-low .shc-discount { color: var(--shc-low-new); }
+        .shc-price.at-historical-low { color: var(--shc-low-flat); font-weight: bold; }
+        .shc-price.at-historical-low .shc-discount { color: var(--shc-low-flat); }
+        .shc-price.locked { color: #e74c3c; font-weight: bold; }
+        .shc-price .shc-low-failed { color: #acb2b8; font-weight: normal; font-style: normal; }
+        .shc-price.locked.shc-lock-chip { display: inline; width: auto; max-width: none;
+            margin: 0; padding: 0; border: 0; background: none;
+            color: #e74c3c; font-size: 11px; font-weight: bold; line-height: inherit;
+            letter-spacing: normal; white-space: nowrap; }
+    `;
+    const SHC_DISCOUNT_BASE_CSS = `
+        .shc-discount-time { display: flex; align-items: center; white-space: nowrap; box-sizing: border-box;
+            text-transform: none; text-shadow: none;
+            font-family: 'Motiva Sans', 'Motiva Sans fallback', sans-serif;
+            font-size: 11px; font-weight: 200; line-height: normal; letter-spacing: normal; color: #9dacbc; }
+        .shc-discount-time .shc-discount-label,
+        .shc-discount-time .shc-discount-value { flex: none; font-family: inherit; font-size: inherit; font-weight: inherit; color: inherit; }
+    `;
 
     let cartStyleNode = null, cartStyleCss = null;
     function mountCartStyle() {
         const css = cartStyleCss || (cartStyleCss = `
-            /* 落点 = 原生价格块左侧（同一 flex 行、右侧价格区）。
-               margin-left:auto 把它和原生价格块一起推到行尾，平台图标留在行首。
-               样式直接沿用愿望单的 .shc-price（两行 block：史低行 / 当前行），不做购物车专属压缩。 */
+            ${SHC_PRICE_BASE_CSS}
             .shc-cart-info { display: inline-flex; align-items: center; gap: 10px;
                 margin: 0 14px 0 auto; flex: 0 1 auto; min-width: 0;
                 font-family: 'Motiva Sans', Arial, sans-serif; letter-spacing: normal; text-transform: none; }
-            .shc-cart-info .shc-price { display: block; width: auto; min-width: 0; max-width: 340px;
-                margin: 0; padding: 0; font-size: 11px; line-height: 1.5; text-align: left;
-                color: #ddd; text-shadow: none; font-style: normal; word-break: break-word; }
-            .shc-cart-info .shc-price .shc-mobile-lowline,
-            .shc-cart-info .shc-price .shc-mobile-currentline { display: block; }
-            .shc-cart-info .shc-price .shc-discount { color: #a5cb00; font-weight: bold; }
-            .shc-cart-info .shc-price.at-low { color: #4a9eff; font-weight: bold; }
-            .shc-cart-info .shc-price.at-low .shc-discount { color: #4a9eff; }
-            .shc-cart-info .shc-price.at-historical-low { color: #a5cb00; font-weight: bold; }
-            .shc-cart-info .shc-price.at-historical-low .shc-discount { color: #a5cb00; }
-            /* 倒计时字体与愿望单原生标签完全一致：
-               rgb(157,172,188) / 11px / Motiva Sans 200 / line-height:normal。 */
+            .shc-cart-info .shc-price { width: auto; min-width: 0; max-width: 340px;
+                margin: 0; padding: 0; line-height: 1.5; text-align: left; }
+            ${SHC_DISCOUNT_BASE_CSS}
             .shc-cart-info .shc-discount-time,
-            .shc-cart-countdown-host .shc-discount-time { position: static; display: flex; align-items: center;
-                white-space: nowrap; flex: none; box-sizing: border-box; text-transform: none; text-shadow: none;
-                font-family: 'Motiva Sans', 'Motiva Sans fallback', sans-serif;
-                font-size: 11px; font-weight: 200; line-height: normal; letter-spacing: normal; color: #9dacbc; }
-            .shc-cart-info .shc-discount-time .shc-discount-label,
-            .shc-cart-info .shc-discount-time .shc-discount-value,
-            .shc-cart-countdown-host .shc-discount-time .shc-discount-label,
-            .shc-cart-countdown-host .shc-discount-time .shc-discount-value {
-                flex: none; font-family: inherit; font-size: inherit; font-weight: inherit; color: inherit; }
-            /* 倒计时独立挂到「添加 | 移除」按钮组的左侧（同一行）。
-               margin-left:auto 把它推到行尾紧贴按钮组，不被 space-between 均分到中间。 */
+            .shc-cart-countdown-host .shc-discount-time { position: static; flex: none; }
             .shc-cart-countdown-host { display: inline-flex; align-items: center;
                 margin: 0 12px 0 auto; flex: 0 1 auto; min-width: 0; }
         `);
@@ -488,25 +420,10 @@
         return cartStyleNode;
     }
 
-    if (/^\/cart(\/|$)/i.test(location.pathname || "")) {
-        try { mountCartStyle(); } catch (_) {}
-        if (document.readyState === "loading") {
-            document.addEventListener("DOMContentLoaded", () => {
-                try { mountCartStyle(); } catch (_) {}
-                startCartEnhancer();
-            }, { once: true });
-        } else {
-            try { mountCartStyle(); } catch (_) {}
-            startCartEnhancer();
-        }
-        return;
-    }
+    const IS_CART_PAGE = /^\/cart(\/|$)/i.test(location.pathname || "");
 
-    // 样式必须在任何量测之前挂载：paintRow 依赖 getBoundingClientRect/getComputedStyle 决定落点，
-    // 原先放在脚本末尾注入，等于让所有落点都量在未上样式的布局上，错位后再靠补画修。
-    // document-start + 最先注入可早于页面首次绘制；自己持有节点，Steam 重排清掉 <style> 时能补挂。
     const STYLE_TEXT = `
-        .shc-cc { position: relative; display: inline-flex; }
+        .shc-cc { position: relative; display: inline-flex; align-items: center; }
         .shc-cc-btn { display: inline-flex; align-items: center; gap: 3px;
             background: rgba(163,186,211,.2); color: #fff; border-radius: 1.5px;
             padding: 1.5px 6.5px; min-height: 18px; font-size: 12px; line-height: 1.25; }
@@ -515,21 +432,9 @@
         .shc-cc-btn .caret { font-size: .68em; opacity: .6; }
         .shc-cc select { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0;
             border: 0; opacity: 0; appearance: none; -webkit-appearance: none; cursor: pointer; }
-        :root { --shc-low-new: #4a9eff; --shc-low-flat: #a5cb00; }
-        .shc-price { word-break: break-word; font-size: 11px; color: #ddd; margin-top: 5px; display: block; width: 100%; box-sizing: border-box; padding-left: 5px;
-            letter-spacing: normal; text-transform: none; text-shadow: none; font-style: normal; }
-        .shc-price .shc-mobile-lowline, .shc-price .shc-mobile-currentline { display: block; }
-        .shc-price .shc-discount { color: #a5cb00; font-weight: bold; }
-        .shc-release-discount-time { position: absolute; z-index: 1; display: flex;
-            align-items: center; white-space: nowrap; pointer-events: none;
-            box-sizing: border-box; text-transform: none; text-shadow: none; }
-        .shc-release-discount-time .shc-discount-label,
-        .shc-release-discount-time .shc-discount-value { flex: none; }
-        .shc-price.at-low { color: var(--shc-low-new); font-weight: bold; }
-        .shc-price.at-low .shc-discount { color: var(--shc-low-new); }
-        .shc-price.at-historical-low { color: var(--shc-low-flat); font-weight: bold; }
-        .shc-price.at-historical-low .shc-discount { color: var(--shc-low-flat); }
-        .shc-price.locked { color: #e74c3c; font-weight: bold; }
+        ${SHC_PRICE_BASE_CSS}
+        ${SHC_DISCOUNT_BASE_CSS}
+        .shc-release-discount-time { position: absolute; z-index: 1; pointer-events: none; }
         .shc-price.side { width: auto; min-width: max-content; max-width: 340px; flex: 0 0 auto;
             white-space: nowrap;
             text-align: left; margin: 0 clamp(6px, 1vw, 14px) 0 0; line-height: 1.5; }
@@ -562,9 +467,6 @@
         .shc-low-toggle:not(.Focusable) > svg { width: 12px; height: 12px; }
         .shc-low-toggle:not(.Focusable)[aria-expanded="true"] { color: #1a9fff; text-decoration: underline; text-underline-offset: 4px; }
         .shc-low-drawer-open { border-radius: 4px; background: rgba(23,29,37,.35); }
-        /* 原生列表整体保留布局但不可见：visibility 不触发 React 的 resizeItem 量测，
-           display:none 会让虚拟列表把隐藏行全当成 0 高、偏移量重合，进而报
-           React #185（更新深度超限）并把整个列表卸载 —— 3695 项愿望单实测 rows 直接归零。 */
         body.shc-low-own-drawer .shc-native-hidden { visibility: hidden !important; pointer-events: none !important; }
         body.shc-low-own-drawer :is(div.Panel[data-index], .wishlist_row[data-appid]):not(#shc-own-drawer *) {
             visibility: hidden !important; pointer-events: none !important; }
@@ -586,8 +488,8 @@
             padding: 10px 12px; box-sizing: border-box;
             border-bottom: 1px solid rgba(255,255,255,.06); background: rgba(0,0,0,.18); }
         #shc-own-drawer .shc-row-inner:hover { background: rgba(255,255,255,.05); }
-        #shc-own-drawer .shc-row-capsule { flex: 0 0 231px; display: block; align-self: flex-start; }
-        #shc-own-drawer .shc-row-capsule img { display: block; width: 231px; height: 87px;
+        #shc-own-drawer .shc-row-capsule { flex: 0 0 var(--shc-cover-w, 231px); display: block; align-self: flex-start; }
+        #shc-own-drawer .shc-row-capsule img { display: block; width: var(--shc-cover-w, 231px); height: var(--shc-cover-h, 87px);
             object-fit: cover; border-radius: 2px; background: #1b2838; }
         #shc-own-drawer .shc-row-body { flex: 1 1 auto; min-width: 0;
             display: flex; flex-direction: column; gap: 5px; }
@@ -602,23 +504,11 @@
         #shc-own-drawer .shc-row-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
         #shc-own-drawer .shc-row-tag { padding: 2px 8px; border-radius: 2px;
             background: rgba(103,193,245,.12); color: #66c0f4; font-size: 11px; line-height: 16px; }
-        /* 抽屉里的用户标签是纯装饰：原生按钮按 tag id 跳转，我们只有名字，接原生会跳错、
-           按名字搜商店也不准。降级成不可交互的展示元素 —— 点击什么都不发生（见 bindDrawerActions）。 */
         #shc-own-drawer .shc-tag-deco { cursor: default !important; outline: none !important; }
         #shc-own-drawer .shc-row-side { flex: 0 0 auto; width: 232px;
             display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 6px; }
-        #shc-own-drawer .shc-row-countdown { display: flex; align-items: center; gap: 4px;
-            font-family: 'Motiva Sans', 'Motiva Sans fallback', sans-serif;
-            font-size: 11px; font-weight: 200; line-height: normal; letter-spacing: normal;
-            color: #9dacbc; white-space: nowrap; }
-        #shc-own-drawer .shc-row-countdown .shc-discount-label,
-        #shc-own-drawer .shc-row-countdown .shc-discount-value {
-            flex: none; font-family: inherit; font-size: inherit; font-weight: inherit; color: inherit; }
-        /* 数值用原生「发行日期」日期的白色，「促销截止：」标签保持标签灰 —— 与原生行同一套配色 */
+        #shc-own-drawer .shc-row-countdown { gap: 4px; }
         #shc-own-drawer .shc-row-countdown .shc-discount-value { color: #fff; }
-        /* 窄屏：原生自己的断点（width<=910px）就把「发行日期：」这类标签 display:none 了，
-           只留数值并靠到信息列起点。倒计时的标签必须跟着收，数值才对得上同一列；
-           这里是照抄原生的同两条断点，交给 CSS 同步生效，不靠 JS 量宽度（量的时候又会被原生重排抢跑）。 */
         @media screen and (width <= 910px) {
             #shc-own-drawer .shc-row-countdown .shc-discount-label { display: none; }
         }
@@ -636,9 +526,6 @@
         #shc-own-drawer .shc-row-remove:hover:not(:disabled) { background: rgba(255,255,255,.16); color: #fff; }
         #shc-own-drawer .shc-in-cart { cursor: pointer; }
         #shc-own-drawer .shc-low-row .shc-price.side { align-self: center; }
-        /* 这 6px 只是自渲染行（.shc-row-side）里倒计时贴右时留的呼吸位。
-           原来写成 .shc-low-row 会把原生骨架行一起扫进去：原生行里倒计时是落进 mid 格的，
-           一旦内联 margin 没生效，这 6px 就漏出来，右缘比史低块短 6px —— 看着就是「史低块没右对齐、略微超出」。 */
         #shc-own-drawer .shc-row-side .shc-row-countdown { margin: 0 6px 0 0; }
         #shc-own-drawer .shc-native-row > .shc-row-countdown { position: absolute; margin: 0; }
         @media (max-width: 720px) {
@@ -725,9 +612,6 @@
         styleNode = style;
         keepStyleAfterNative();
     }
-    // 脚本样式和 Steam 原生样式表一起进 <head>：注入不再等原生样式表加载完，
-    // 顺序问题交给这里——head 里每新增一张原生样式表，就把自己挪到它后面，
-    // 这样同优先级下脚本规则始终压得住原生规则，也不会出现「脚本样式先到、原生行后跳一下」。
     function keepStyleAfterNative() {
         const head = document.head || document.documentElement;
         if (!head || !styleNode || !styleNode.isConnected) return;
@@ -796,17 +680,14 @@
 
     const XHH_GAP_START = 200, XHH_GAP_MIN = 150, XHH_GAP_MAX = 30000;
     const XHH_CONCURRENCY = 1;
-    // 官方文档上限 300 次/分钟；本地硬顶留余量取 250（本地时钟误差/多标签页并发竞争），
-    // 服务端返回 X-RateLimit-* 头时以响应头的 Remaining 为准提前收敛。
     const XHH_PER_MIN_DOC = 300;
-    const XHH_PER_MIN = 250, XHH_WINDOW = 60e3;
+    const XHH_PER_MIN = 200, XHH_WINDOW = 60e3;
 
     const XHH_JITTER = 0.2;
 
     const XHH_AIMD_EVERY = 12, XHH_AIMD_DECAY = 0.9;
 
     const XHH_STAMPS_CAP = 420;
-    // 超时/网络错误/5xx 这类「没送达或服务端临时故障」先隔一会儿重试 1 次；403/429 不重试
     const XHH_RETRY_DELAY = 800;
     const LOCK_PROBE_CONCURRENCY = 2;
     const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -839,8 +720,6 @@
         };
         await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, lane));
     }
-    // 闸门：同一主机的请求排队发出，相邻两次发起至少间隔 track.gap；
-    // gap 由调用方按成败调整——被限流就翻倍，顺利就逐步收紧，避免固定间隔白等。
     function createGate(track) {
         let tail = Promise.resolve();
         return () => {
@@ -860,8 +739,6 @@
     const xhhTrack = { gap: XHH_GAP_START, last: 0 };
     let xhhReqBusy = false;
     // ── AugmentedSteam 限流（服务端 IpThrottleMiddleware：按 IP 每 60 分钟 200 次）──────
-    // 本地取更严格的 60 分钟滑动窗口 180 次（留余量给同 IP 的插件/其他标签页），跨标签页用
-    // Web Locks 原子记账；429 的 Retry-After 落盘，解禁前所有请求直接跳过（Steam 现价不阻塞）。
     const augGuard = (() => {
         const hit = cacheRaw(AUG_COOLDOWN_KEY);
         const val = hit && hit.v === CACHE_SCHEMA && hit.value ? hit.value : null;
@@ -958,7 +835,6 @@
     const XHH_COOLDOWN_KEY = "steamHistoryXhhCooldown";
     const XHH_BUDGET_KEY = "steamHistoryXhhBudget";
     const XHH_COOLDOWN_BASE = 30 * 60e3, XHH_COOLDOWN_MAX = 24 * 60 * 60e3, XHH_STRIKE_RESET = 24 * 60 * 60e3;
-    // 限速状态（上次请求时间 / 60 秒窗口内的时间戳 / 当前间隔）落盘，跨刷新、跨标签页共用。
     function xhhReadBudget() {
         const hit = cacheRaw(XHH_BUDGET_KEY);
         const raw = hit && hit.v === CACHE_SCHEMA && hit.value ? hit.value : null;
@@ -987,10 +863,6 @@
         if (b.gap) xhhTrack.gap = b.gap;
         if (b.last) xhhTrack.last = b.last;
     }
-    // 每次真正发出小黑盒请求前都必须先过这里：同时满足「与上一次请求间隔 >= gap」和
-    // 「任意 60 秒内 <= XHH_PER_MIN 次」。等待期间用户切国家/刷新会由 gen 检查在调用方丢弃。
-    // 跨标签页用 Web Locks 把「查预算 → 记账」包成原子操作（同一 Steam 源下所有标签页共用一把锁）；
-    // 不支持 Web Locks 的环境退回单页内的重读校验。
     function withBudgetLock(name, fn) {
         try {
             if (navigator.locks && typeof navigator.locks.request === "function") {
@@ -1004,8 +876,6 @@
     function xhhServerWait(b, now) {
         if (b.remaining == null || !(b.resetAt > now)) return 0;
         if (b.remaining <= 0) return b.resetAt - now;
-        // 余量低于 15% 时把「距重置时间的均速」当额外间隔：距上次请求不足 pace 才等，
-        // 不能每轮循环都重算（否则 remaining 要等请求后才减，会一直等到重置时间）。
         if (b.remaining < b.limit * 0.15) {
             const pace = (b.resetAt - now) / (b.remaining + 1);
             const last = Number(b.last) || 0;
@@ -1015,8 +885,7 @@
     }
     async function xhhThrottle() {
         for (;;) {
-            if (xhhCoolingDown()) { scheduleXhhResume(); return false; }
-            // 同一页面内严格单在途：上一请求没结束前不发下一个（跨标签页靠落盘的 last）
+            if (xhhCoolingDown()) return false;
             if (xhhReqBusy) { await sleep(100); continue; }
             const now = Date.now();
             const b = xhhReadBudget();
@@ -1082,11 +951,9 @@
         return {
             until: val && Number(val.until) > Date.now() ? Number(val.until) : 0,
             strikes: val ? Math.max(0, Number(val.strikes) || 0) : 0,
-            lastBlockAt: val ? Math.max(0, Number(val.lastBlockAt) || 0) : 0,
-            timer: null
+            lastBlockAt: val ? Math.max(0, Number(val.lastBlockAt) || 0) : 0
         };
     })();
-    // 启动时沿用上次落盘的间隔（被封过一次后恢复的节奏更慢，不会因为刷新又回到最快）
     try { xhhTrack.gap = xhhReadBudget().gap; } catch (_) {}
     const xhhCoolingDown = () => xhhGuard.until > Date.now();
     function xhhPersistCooldown() {
@@ -1098,8 +965,6 @@
             }
         } catch (_) {}
     }
-    // 解析小黑盒响应头（官方文档：X-RateLimit-Limit / -Remaining / -Reset / -Reset-After）：
-    // 有服务端数据就以它为准，本地 280/分 只作为没有响应头时的兜底。429/403 时还看 Retry-After。
     function xhhParseRetryAfter(h) {
         if (!h) return 0;
         const v = Number(h["retry-after"]);
@@ -1119,7 +984,6 @@
         else if (rst > 0) resetAt = rst > 1e12 ? rst : rst * 1000;
         try {
             const b = xhhReadBudget();
-            // 官方文档上限是 300；服务端若给的是更小的额度，以更小的为准
             if (lim > 0) b.limit = Math.max(1, Math.min(XHH_PER_MIN_DOC, Math.round(lim)));
             if (Number.isFinite(rem)) b.remaining = Math.max(0, Math.round(rem));
             if (resetAt > now) b.resetAt = resetAt;
@@ -1131,7 +995,6 @@
         xhhGuard.strikes++;
         xhhGuard.lastBlockAt = Date.now();
         let wait = Math.min(XHH_COOLDOWN_MAX, XHH_COOLDOWN_BASE * Math.pow(2, Math.min(6, xhhGuard.strikes - 1)));
-        // 服务端明确给了 Retry-After 就至少等到那个时间点
         if (retryAfterMs > 0) wait = Math.min(XHH_COOLDOWN_MAX, Math.max(wait, retryAfterMs));
         xhhGuard.until = Date.now() + wait;
 
@@ -1142,7 +1005,6 @@
             xhhWriteBudget(b);
         } catch (_) {}
         xhhPersistCooldown();
-        scheduleXhhResume();
     }
     let xhhOkStreak = 0;
     function xhhNoteOk() {
@@ -1151,8 +1013,6 @@
             xhhGuard.lastBlockAt = 0;
             xhhPersistCooldown();
         }
-        // AIMD：连续成功若干次后小幅收紧（×0.9），被拒时由 xhhNoteBlocked 翻倍；
-        // 比原先「每次成功固定 -10ms」在长队列上恢复更快、也更不容易一路冲回上限。
         xhhOkStreak++;
         if (xhhOkStreak >= XHH_AIMD_EVERY) {
             xhhOkStreak = 0;
@@ -1166,43 +1026,6 @@
             }
         }
     }
-    function scheduleXhhResume() {
-        if (xhhGuard.timer) return;
-        const wait = Math.max(1000, xhhGuard.until - Date.now() + 500);
-        xhhGuard.timer = setTimeout(() => {
-            xhhGuard.timer = null;
-            if (xhhCoolingDown()) { scheduleXhhResume(); return; }
-            resumeXhhLows();
-        }, wait);
-    }
-    // 冷却结束 / 中途被限流停下的那批项：从当前 prices 里找出「有现价、没史低」的重新排队。
-    function resumeXhhLows() {
-        const ids = [];
-        Object.keys(prices).forEach(key => {
-            const info = prices[key];
-            if (!info || !info.current || info.noPrice || info.regionLocked) return;
-            if (info.lowest && info.lowest.price) return;
-            const id = Number(key.split("/")[1]);
-            if (id > 0) ids.push(id);
-        });
-        if (!ids.length) return;
-        const gen = generation, country = currentCountry;
-        xhhInflight++;
-        xhhChain = xhhChain
-            .then(() => attachXhhLows({ app: ids }, country, prices, gen))
-            .catch(() => {})
-            .then(() => {
-                xhhInflight--;
-                if (gen !== generation) return;
-                dataVersion++;
-                markCacheDirty();
-                paintVisibleRows();
-                scheduleSummary();
-                updateCollectionProgress();
-
-                queueXhhPrevLows(prices, country, gen);
-            });
-    }
     const store = {
         readEntry(key) {
             const hit = GM_getValue(key, null);
@@ -1215,6 +1038,7 @@
             return life == null || Date.now() - hit.t < life ? hit.value : null;
         },
         write(key, value) {
+            if (cacheWiped) return;
             GM_setValue(key, { v: STORE_VERSION, t: Date.now(), value: value });
         }
     };
@@ -1337,7 +1161,6 @@
         } catch (_) {}
         return "";
     }
-    // 原生价格栏必须用 Steam 渲染原生价格时的商店国家；steamCountry cookie 是 HttpOnly，读不到。
     function nativeStoreCountry() {
         if (nativeCountryLocked) return nativeCountryCache;
         const page = pageStoreCountry();
@@ -1375,8 +1198,6 @@
             voucher: true,
             shops: [ 61 ]
         }, null, {
-            // 服务端 IpThrottleMiddleware 超限时返回 429 + Retry-After（单位秒），
-            // 收到就按它把 AugmentedSteam 整体停到解禁时刻。
             onHeaders: h => {
                 try {
                     const ra = Number(h && h["retry-after"]);
@@ -1386,28 +1207,27 @@
         }).then(d => {
             const prices = d.prices || {};
 
+            const checkedAt = Date.now();
             Object.keys(prices).forEach(key => {
                 const entry = prices[key];
+                entry.augCheckedAt = checkedAt;
                 const lo = entry && entry.lowest;
                 if (!lo || !lo.price || !Number.isFinite(lo.price.amount) || lo.price.amount <= 0) return;
                 if (!CURRENCY_SYMBOLS[lo.price.currency]) return;
                 const ts = Date.parse(lo.timestamp);
-                // 数据源「第一次看到当前这个价」的时间，作为本次折扣起点的兜底锚点。
-                // 必须在 mergeRegionPrices 用 Steam 价覆盖 entry.current 之前记下来。
                 const seenAt = Date.parse(entry.current && entry.current.timestamp);
                 entry.lowest = {
                     price: { amount: lo.price.amount, currency: lo.price.currency },
                     cut: Number(lo.cut) > 0 ? Number(lo.cut) : 0,
-                    approx: ZERO_DECIMAL.has(lo.price.currency) || lo.price.currency === "UAH"
+                    approx: ZERO_DECIMAL.has(lo.price.currency)
                 };
 
                 if (Number.isFinite(ts)) { entry.lowAt = ts; entry.lowAtReal = true; entry.lowOriginAt = ts; }
+                entry.lowCheckedAt = checkedAt;
                 if (Number.isFinite(seenAt)) entry.currentSeenAt = seenAt;
             });
             return prices;
         }).catch(err => {
-            // 429 = 服务端按 IP 每小时额度已满：把解禁时间落盘，之后所有标签页/刷新都直接跳过
-            // AugmentedSteam 请求（Steam 现价照常拉），不要换个通道或连续重试继续撞 429。
             if (Number(err && err.shcStatus) === 429) augNoteBlocked(retryAfterMs);
             throw err;
         });
@@ -1475,14 +1295,176 @@
             return out;
         }).catch(() => null);
     }
-    // 小黑盒不是官方开放平台的高频接口，历史价一旦记录极少变化；24h 到期重拉是请求量最大的来源。
-    // 史低历史改为 7 天复用，现价仍然每次实时拉（lowest 与当前折扣的对比不受影响）。
-    const XHH_LOW_TTL = 7 * 24 * 60 * 60e3;
+    // ── 史低新鲜度：统一只看 lowCheckedAt ──
+    const LOW_TTL = 14 * 24 * 60 * 60e3;
+    const PREV_LOW_TTL = 30 * 24 * 60 * 60e3;
+    const LOW_ACTIVE_TTL = 6 * 60 * 60e3;
+    const XHH_NEG_TTL = 12 * 60 * 60e3;
+    const LOW_FIELDS = [ "lowest", "lowAt", "lowAtReal", "lowOriginAt", "lowCheckedAt", "currentSeenAt", "prevLow", "prevForLow", "prevCheckedAt", "augCheckedAt", "xhhCheckedAt", "promoCheckedAt", "xhhCount", "xhhPastMin", "xhhNewLow", "xhhMetaFor", "lowFailed" ];
 
-    async function fetchXhhLowest(appid, country) {
-        // 调用方已经通过 xhhThrottle 拿到并发槽位：无论走哪条分支，结束时都必须 xhhNoteDone 归还，
-        // 否则 xhhReqBusy 会永远为 true，后续所有小黑盒请求都会卡死在等待里。
-        if (xhhCoolingDown()) { xhhNoteDone(); scheduleXhhResume(); return null; }
+    function lowFresh(info, now) {
+        const checked = Number(info && info.lowCheckedAt) || 0;
+        if (!(checked > 0)) return false;
+        const t = now || Date.now();
+        return t - checked < LOW_TTL;
+    }
+    function augSettled(info, now) {
+        if (!info) return false;
+        const t = now || Date.now();
+        if (info.lowest && info.lowest.price && lowFresh(info, t)) return true;
+        const augAt = Number(info.augCheckedAt) || 0;
+        return augAt > 0 && t - augAt < LOW_TTL;
+    }
+
+    function lowKeyOf(info) {
+        const lo = info && info.lowest && info.lowest.price;
+        if (!lo) return "";
+        return `${lo.amount}|${lo.currency}`;
+    }
+    function metaBoundOf(info) {
+        return !info.xhhMetaFor || info.xhhMetaFor === lowKeyOf(info);
+    }
+    function clearXhhMeta(entry) {
+        entry.xhhCount = null;
+        entry.xhhPastMin = null;
+        entry.xhhNewLow = null;
+        entry.xhhMetaFor = null;
+    }
+    function bindXhhMeta(entry, res) {
+        entry.xhhCount = Number.isFinite(res.count) ? res.count : null;
+        entry.xhhPastMin = res.pastMin || null;
+        entry.xhhNewLow = typeof res.newLow === "boolean" ? res.newLow : null;
+        entry.xhhMetaFor = lowKeyOf(entry);
+        entry.newLow = markNewLow(entry);
+    }
+    function prevLowValid(info) {
+        const p = info && info.prevLow;
+        const lo = info && info.lowest && info.lowest.price;
+        if (!p || !p.price || !lo) return false;
+        if (p.price.currency !== lo.currency) return false;
+        const tol = lowTolOf(lo);
+        if (!(p.price.amount > lo.amount + tol)) return false;
+        const bound = info.prevForLow;
+        return !bound || bound === lowKeyOf(info);
+    }
+    function prevLowOf(info) {
+        return prevLowValid(info) ? info.prevLow : null;
+    }
+    function needXhhMeta(entry, now) {
+        if (!entry || !entry.lowest || !entry.lowest.price || !entry.current || !entry.current.price) return false;
+        if (entry.xhhMetaFor && entry.xhhMetaFor !== lowKeyOf(entry)) clearXhhMeta(entry);
+        if (isNoDiscountGame(entry)) return false;
+        if (isCurrentBelowLowest(entry)) return false;
+        const lo = entry.lowest.price, cp = entry.current.price;
+        if (lo.currency !== cp.currency) return false;
+        const tol = lowTolOf(lo);
+        if (cp.amount > lo.amount + tol) return false;
+        const t = now || Date.now();
+        if (entry.prevLow && !prevLowValid(entry)) {
+            entry.prevLow = null;
+            entry.prevForLow = null;
+            entry.prevCheckedAt = 0;
+        }
+        const at = Number(entry.prevCheckedAt) || 0;
+        const bound = metaBoundOf(entry);
+        const hasEvidence = bound && (
+            Number.isInteger(entry.xhhCount) && entry.xhhCount >= 1
+            || !!(entry.xhhPastMin && entry.xhhPastMin.price)
+            || typeof entry.xhhNewLow === "boolean"
+        );
+        if (!hasEvidence && newLowByTime(entry) === null) {
+            if (!(at > 0 && t - at < XHH_NEG_TTL)) return true;
+        }
+        if (entry.newLow) {
+            if (entry.prevLow) return !(at > 0 && t - at < PREV_LOW_TTL);
+            return !(at > 0 && t - at < XHH_NEG_TTL);
+        }
+        return false;
+    }
+    function readXhhNewLow(r) {
+        if (!r || typeof r !== "object") return null;
+        const cands = [
+            r.new_lowest, r.is_new_lowest, r.newLowest,
+            r.lowest_info && r.lowest_info.new_lowest,
+            r.lowest_info_v2 && r.lowest_info_v2.new_lowest,
+            r.current && r.current.new_lowest
+        ];
+        for (const v of cands) {
+            if (v === undefined || v === null || v === "") continue;
+            if (typeof v === "boolean") return v;
+            const n = Number(v);
+            if (n === 1) return true;
+            if (n === 0) return false;
+            if (typeof v === "string") {
+                const s = v.trim().toLowerCase();
+                if (s === "true" || s === "yes") return true;
+                if (s === "false" || s === "no") return false;
+            }
+        }
+        return null;
+    }
+    // 低价区（独联体/阿根廷/土耳其）史低精确化：用原价×折扣反算，避免 XHH 近似值
+    function refineLowForRegion(low, current, country) {
+        if (!low || !low.price) return low;
+        if (!(country === "az" || country === "tr" || country === "ar")) return low;
+        const cut = Number(low.cut);
+        const regularCents = Number(current && current.regularCents);
+        if (!(cut > 0) || !(regularCents > 0)) return low;
+        if (low.price.currency !== (current && current.price && current.price.currency)) return low;
+        const exact = Math.floor(regularCents * (100 - cut) / 100) / 100;
+        if (Math.abs(exact - low.price.amount) <= 0.1) low.price.amount = exact;
+        return low;
+    }
+    function parseXhhHistory(r, currency, approx, baseLow) {
+        const li = r && r.lowest_info;
+        if (!li) return null;
+        const amount = Number(li.price);
+        if (!(amount > 0)) return null;
+        const originAt = Date.parse(li.date);
+        const lowest = {
+            price: { amount: amount, currency: currency },
+            cut: Number(li.discount) > 0 ? Number(li.discount) : 0,
+            approx: approx
+        };
+        const tol = lowTolOf({ approx });
+        let baseAmt = amount;
+        let baseOk = true;
+        if (baseLow && baseLow.price) {
+            if (baseLow.price.currency !== currency) baseOk = false;
+            else if (Number(baseLow.price.amount) > 0) baseAmt = Number(baseLow.price.amount);
+        }
+        const rows = (Array.isArray(r.prices) ? r.prices : [])
+            .map(p => ({ amount: Number(p && p.price), cut: Number(p && p.discount) > 0 ? Number(p.discount) : 0, at: Number(p && p.date) || 0 }))
+            .filter(p => p.amount > 0);
+        const history = !baseOk ? [] : rows
+            .filter(p => p.amount > baseAmt + tol)
+            .sort((a, b) => a.amount - b.amount);
+        const prev = history.length ? {
+            price: { amount: history[0].amount, currency: currency },
+            cut: history[0].cut,
+            at: history[0].at * 1000,
+            approx: approx
+        } : null;
+        const countRaw = r && r.lowest_info_v2 && r.lowest_info_v2.count;
+        const countNum = Number(countRaw);
+        const count = countRaw !== undefined && countRaw !== null && countRaw !== ""
+            && Number.isInteger(countNum) && countNum >= 1 ? countNum : null;
+        let pastMin = null;
+        if (Number.isFinite(originAt)) {
+            let best = null;
+            rows.forEach(p => {
+                if (!(p.at > 0) || p.at * 1000 >= originAt) return;
+                if (best === null || p.amount < best) best = p.amount;
+            });
+            if (best !== null) pastMin = { price: { amount: best, currency: currency }, approx: approx };
+        }
+        return {
+            lowest: lowest, prev: prev, originAt: Number.isFinite(originAt) ? originAt : null,
+            count: count, pastMin: pastMin, newLow: readXhhNewLow(r)
+        };
+    }
+    async function fetchXhhLowest(appid, country, baseLow) {
+        if (xhhCoolingDown()) { xhhNoteDone(); return null; }
         let retryAfterMs = 0;
         try {
             let d = null, lastErr = null;
@@ -1492,7 +1474,6 @@
                     d = await getJSON({
                         url: `${XHH_HISTORY}?appid=${appid}&cc=${country}`,
                         headers: { Accept: "application/json" },
-                        // 官方文档的 X-RateLimit-* / Retry-After 都在响应头里，拿到就用于精准限速
                         onHeaders: h => {
                             try {
                                 xhhNoteHeaders(h);
@@ -1506,52 +1487,26 @@
                 } catch (err) {
                     lastErr = err;
                     const st = Number(err && err.shcStatus) || 0;
-                    // 只有「没送达/超时/5xx 临时故障」值得隔一会儿重试一次；
-                    // 403/429 是服务端主动拒绝，重试只会加重封禁，直接进冷却。
                     const retryable = err && err.shcKind === "transport" ? true : (st >= 500 && st < 600);
                     if (!retryable || attempt > 0) break;
                     await sleep(XHH_RETRY_DELAY + Math.random() * 400);
                 }
             }
             if (lastErr) throw lastErr;
-            // 小黑盒「查不到这款游戏」时返回的是 status:"ok" + result:{}（或 result 里没有 lowest_info），
-            // 只有 status 非 ok（被限流/风控/参数拒绝）才是接口拒绝，不能和「没数据」混为一谈。
             if (!d || d.status !== "ok") {
                 xhhNoteBlocked(retryAfterMs);
                 return null;
             }
             xhhNoteOk();
+            const NO_LOW = { lowest: null, prev: null, originAt: null, count: null, pastMin: null, newLow: null };
             const r = d.result || {};
-            const li = r.lowest_info;
-            if (!li) return null;
+            if (!r.lowest_info) return NO_LOW;
             const currency = (r.lowest_info_v2 && r.lowest_info_v2.currency) || (r.prices && r.prices[0] && r.prices[0].currency);
-            if (!CURRENCY_SYMBOLS[currency]) return null;
-            const amount = Number(li.price);
-            if (!(amount > 0)) return null;
-
-            const approx = ZERO_DECIMAL.has(currency) || currency === "UAH";
-
-            const originAt = Date.parse(li.date);
-            const lowest = {
-                price: { amount: amount, currency: currency },
-                cut: Number(li.discount) > 0 ? Number(li.discount) : 0,
-                approx: approx
-            };
-            const tol = approx ? 1 : .01;
-            const history = (Array.isArray(r.prices) ? r.prices : [])
-                .map(p => ({ amount: Number(p && p.price), cut: Number(p && p.discount) > 0 ? Number(p.discount) : 0, at: Number(p && p.date) || 0 }))
-                .filter(p => p.amount > 0 && p.amount > amount + tol)
-                .sort((a, b) => a.amount - b.amount);
-            const prev = history.length ? {
-                price: { amount: history[0].amount, currency: currency },
-                cut: history[0].cut,
-                at: history[0].at * 1000,
-                approx: approx
-            } : null;
-            return { lowest: lowest, prev: prev, originAt: Number.isFinite(originAt) ? originAt : null };
+            if (!CURRENCY_SYMBOLS[currency]) return NO_LOW;
+            const approx = ZERO_DECIMAL.has(currency);
+            const parsed = parseXhhHistory(r, currency, approx, baseLow);
+            return parsed || NO_LOW;
         } catch (_) {
-            // HTTP 403 / 429 / 重试后仍失败的网络错误：按被拒绝处理 → 冷却，别接着打；
-            // 有 Retry-After 时按服务端给的时间等
             xhhNoteBlocked(retryAfterMs);
             return null;
         } finally {
@@ -1568,6 +1523,13 @@
     }
     let xhhChain = Promise.resolve();
     let xhhInflight = 0;
+    function settleLowFailed(keys) {
+        keys.forEach(key => {
+            const e = prices[key];
+            if (!e || e.noPrice || e.regionLocked) return;
+            e.lowFailed = !(e.lowest && e.lowest.price);
+        });
+    }
     function queueXhhLows(chunk, country, merged, gen, prevPrices) {
         xhhInflight++;
         xhhChain = xhhChain
@@ -1576,6 +1538,7 @@
             .then(() => {
                 xhhInflight--;
                 if (gen !== generation) return;
+                settleLowFailed(chunk.app.map(id => `app/${id}`));
                 dataVersion++;
                 markCacheDirty();
                 paintVisibleRows();
@@ -1584,9 +1547,20 @@
             });
         return xhhChain;
     }
+    function commitXhhPrev(entry, prev, allowOverwrite) {
+        if (!prev || (entry.prevLow && !allowOverwrite)) return false;
+        const lo = entry.lowest && entry.lowest.price;
+        const pp = prev.price;
+        const tol = lowTolOf(lo);
+        if (!lo || !pp || pp.currency !== lo.currency || pp.amount <= lo.amount + tol) return false;
+        entry.prevLow = prev;
+        entry.prevForLow = lowKeyOf(entry);
+        return true;
+    }
     async function attachXhhLows(chunk, country, merged, gen, prevPrices) {
         const history = prevPrices || prices;
         const visible = collectVisibleKeys();
+        const augPrimary = COUNTRIES[country].lowSource === "augmented";
         const targets = [];
         [ ...chunk.app ]
             .sort((a, b) => Number(visible.has(`app/${b}`)) - Number(visible.has(`app/${a}`)))
@@ -1595,11 +1569,17 @@
                 if (!merged[key] || !merged[key].current) return;
                 if (merged[key].lowest && merged[key].lowest.price) return;
                 const prev = history[key];
-                if (prev && prev.lowest && Date.now() - (prev.lowAt || 0) < XHH_LOW_TTL) {
+                if (prev && prev.lowest && prev.lowest.price && lowFresh(prev)) {
                     merged[key].lowest = prev.lowest;
                     merged[key].lowAt = prev.lowAt;
                     if (Number.isFinite(prev.lowOriginAt)) merged[key].lowOriginAt = prev.lowOriginAt;
+                    if (Number.isFinite(prev.lowCheckedAt)) merged[key].lowCheckedAt = prev.lowCheckedAt;
                     return;
+                }
+                const xhhAt = Number(prev && prev.xhhCheckedAt) || 0;
+                if (xhhAt > 0) {
+                    const negTtl = augPrimary && (augSettled(merged[key]) || augSettled(prev)) ? LOW_TTL : XHH_NEG_TTL;
+                    if (Date.now() - xhhAt < negTtl) return;
                 }
                 targets.push({ appid: appid, key: key });
             });
@@ -1614,43 +1594,49 @@
             const res = await fetchXhhLowest(target.appid, country);
             if (gen !== generation) return;
             if (xhhCoolingDown()) return;
-            const low = res && res.lowest;
-            if (low && (country === "az" || country === "tr" || country === "ar")) {
-                const cents = Math.floor(current.regularCents * (100 - low.cut) / 100);
-                const exact = cents / 100;
-                if (low.cut > 0 && cents > 0 && low.price.currency === current.price.currency
-                    && Math.abs(exact - low.price.amount) <= 0.1) low.price.amount = exact;
-            }
+            const low = refineLowForRegion(res && res.lowest, current, country);
+            const originAt = Number(res && res.originAt);
             if (low) {
-                merged[target.key].lowest = low;
-                merged[target.key].lowAt = Date.now();
-                if (Number.isFinite(res && res.originAt)) merged[target.key].lowOriginAt = res.originAt;
-
-                merged[target.key].newLow = markNewLow(merged[target.key]);
+                const e = merged[target.key];
+                e.lowest = low;
+                e.lowAt = Number.isFinite(originAt) && originAt > 0 ? originAt : Date.now();
+                if (Number.isFinite(originAt)) e.lowOriginAt = originAt;
+                e.lowCheckedAt = Date.now();
+                bindXhhMeta(e, res);
             }
-            if (res && res.prev && !merged[target.key].prevLow) merged[target.key].prevLow = res.prev;
+            if (res) merged[target.key].xhhCheckedAt = Date.now();
+            commitXhhPrev(merged[target.key], res && res.prev, false);
         }, XHH_CONCURRENCY);
     }
 
     async function attachXhhPrevLows(keys, country, merged, gen) {
-        const targets = keys.filter(key => merged[key] && merged[key].newLow && !merged[key].prevLow);
+        const targets = keys.filter(key => needXhhMeta(merged[key]));
         if (!targets.length) return;
         await mapPool(targets, async key => {
             if (gen !== generation) return;
             if (!(await xhhThrottle())) return;
             if (gen !== generation) { xhhNoteDone(); return; }
             const entry = merged[key];
-            if (!entry || !entry.newLow || entry.prevLow) { xhhNoteDone(); return; }
-            const res = await fetchXhhLowest(Number(key.split("/")[1]), country);
+            if (!needXhhMeta(entry)) { xhhNoteDone(); return; }
+            const res = await fetchXhhLowest(Number(key.split("/")[1]), country, entry.lowest);
             if (gen !== generation) return;
-            if (res && res.prev) {
-                entry.prevLow = res.prev;
-                if (prices[key] && prices[key] !== entry) prices[key].prevLow = res.prev;
+            if (!res) return;
+            entry.prevCheckedAt = Date.now();
+            if (Number.isFinite(res.count) || res.pastMin || typeof res.newLow === "boolean") bindXhhMeta(entry, res);
+            if (commitXhhPrev(entry, res.prev, true)) {
+                if (prices[key] && prices[key] !== entry) {
+                    prices[key].prevLow = entry.prevLow;
+                    prices[key].prevForLow = entry.prevForLow;
+                    prices[key].prevCheckedAt = entry.prevCheckedAt;
+                }
+            }
+            if (prices[key] && prices[key] !== entry) {
+                LOW_FIELDS.forEach(f => { if (entry[f] != null && prices[key][f] == null) prices[key][f] = entry[f]; });
             }
         }, XHH_CONCURRENCY);
     }
     function queueXhhPrevLows(merged, country, gen) {
-        const keys = Object.keys(merged).filter(key => merged[key] && merged[key].newLow && !merged[key].prevLow);
+        const keys = Object.keys(merged).filter(key => needXhhMeta(merged[key]));
         if (!keys.length) return;
         xhhInflight++;
         xhhChain = xhhChain
@@ -1684,7 +1670,6 @@
             .then(() => fetchPrices({ app: [] }, country, [ ...appsByPackage.keys() ]))
             .then(d => { tightenGap(augTrack, AUG_GAP_MIN, 120); return d; })
             .catch(err => {
-                // 额度用完 / 429 冷却中：直接跳过 Aug，别把 gap 翻倍拖慢解禁后的恢复
                 if (err && (err.shcKind === "budget" || Number(err.shcStatus) === 429)) return null;
                 relaxGap(augTrack, AUG_GAP_MAX);
                 return null;
@@ -1697,6 +1682,7 @@
             keys.forEach(key => {
                 merged[key].lowest = lowest;
                 merged[key].lowAt = Date.now();
+                merged[key].lowCheckedAt = Date.now();
             });
         });
     }
@@ -1787,8 +1773,6 @@
     let prices = {};
     let expectedCount = 0;
     let serverWishlistLoaded = false;
-    // 服务端全量愿望单（GetWishlist）是否已经回来过：没回来前 total 只是首屏 DOM 行数，
-    // 不能据此判定「加载完成」（见 updateCollectionProgress / startCollection）。
     let serverWishlistReady = false;
     let collecting = 0;
     let draining = false;
@@ -1830,6 +1814,8 @@
             const hit = bucket[key];
 
             if (!hit || hit.noPrice || !(now - hit.savedAt <= PRICE_KEEP)) return;
+            if (!hit.lowCheckedAt && hit.lowest && hit.lowest.price) hit.lowCheckedAt = hit.savedAt;
+            if (hit.prevLow && !hit.prevForLow && hit.lowest && hit.lowest.price) hit.prevForLow = lowKeyOf(hit);
             prices[key] = hit;
             hit.newLow = markNewLow(hit);
         });
@@ -1838,24 +1824,51 @@
             try { queueXhhPrevLows(prices, currentCountry, generation); } catch (_) {}
         }, 1500);
     }
-    // 写盘是同步 JSON.stringify，属于长任务；拉长到 1200ms 且只在真有改动时写，
-    // 避免每批提交都触发一次序列化造成的掉帧与排版抖动。
     let cacheDirty = false;
-    function writePriceCache() {
-        if (!cacheDirty) return;
-        cacheDirty = false;
+    function collectPriceBucket() {
         const bucket = {};
         Object.keys(prices).forEach(key => {
             const entry = prices[key];
-            // 无数据记录不落盘：下次打开要重新拉，不该被旧缓存钉住。
             if (!entry || entry.noPrice || !hasAnyPrice(entry)) return;
             bucket[key] = entry;
         });
-        store.write(priceKeyOf(currentCountry.toUpperCase()), bucket);
+        return bucket;
+    }
+    function mergePriceBucket(code, mine) {
+        const disk = readBucket(code);
+        const merged = {};
+        Object.keys(disk).forEach(key => {
+            const entry = disk[key];
+            if (!entry || entry.noPrice || !hasAnyPrice(entry)) return;
+            merged[key] = entry;
+        });
+        Object.keys(mine).forEach(key => {
+            const old = merged[key];
+            const now = mine[key];
+            if (!old) { merged[key] = now; return; }
+            const out = Number(now.savedAt) >= Number(old.savedAt) ? now : old;
+            LOW_FIELDS.forEach(f => {
+                if (out[f] != null) return;
+                const other = out === now ? old : now;
+                if (other[f] != null) out[f] = other[f];
+            });
+            if (out.prevLow && out.prevForLow && out.lowest && out.lowest.price && out.prevForLow !== lowKeyOf(out)) {
+                out.prevLow = null;
+                out.prevForLow = null;
+                out.prevCheckedAt = 0;
+            }
+            merged[key] = out;
+        });
+        return merged;
+    }
+    function writePriceCache() {
+        if (!cacheDirty) return;
+        cacheDirty = false;
+        const code = currentCountry.toUpperCase();
+        store.write(priceKeyOf(code), mergePriceBucket(code, collectPriceBucket()));
     }
     const savePriceCache = debounce(writePriceCache, 1200);
     const markCacheDirty = () => { cacheDirty = true; savePriceCache(); };
-    // 关页面/切后台时立刻落盘，否则最后一批价格会丢，下次进来又得重新请求
     const flushPriceCache = () => writePriceCache();
 
     function keyOfHref(href) {
@@ -2120,9 +2133,6 @@
             chunk.app.push(Number(item.id));
         };
         const filtered = isFilteredView();
-        // 两种视图都先取可见行：滚到哪先出哪的价格。
-        // 在筛选视图（含史低抽屉）下只按 appid 顺序取，滚到下面时那些项排在队尾，
-        // 要等前面全部取完才出价格，表现为「滑下去很久才加载」。
         visibleRows.forEach(row => {
             const r = rowRef(row);
             if (r) take(r.key);
@@ -2167,13 +2177,7 @@
             }
             if (!firstBatchDone) firstBatchDone = true;
             const useAug = COUNTRIES[country].lowSource === "augmented";
-            // 史低历史 7 天有效（XHH_LOW_TTL）：这一批所有项都已有未过期的 lowest 时，
-            // 不再重复向 AugmentedSteam 要史低（刷新/重开只消耗 1 个 Steam 请求），
-            // 把每小时 200 次的 IP 额度留给真正缺史低的项 —— 既更快又更不容易撞 429。
-            const augFresh = useAug && chunk.app.every(id => {
-                const info = prices[`app/${id}`];
-                return !!(info && info.lowest && info.lowest.price && info.savedAt > 0 && Date.now() - info.savedAt < XHH_LOW_TTL);
-            });
+            const augFresh = useAug && chunk.app.every(id => augSettled(prices[`app/${id}`]));
             const needAug = useAug && !augFresh;
             const [ augRaw, steam ] = await Promise.all([
                 needAug
@@ -2197,24 +2201,40 @@
             if (gen !== generation) continue;
             const ok = steam !== null;
             const aug = augRaw || {};
+            const augAsked = needAug && !!augRaw && typeof augRaw === "object";
             const lowsBefore = {};
             chunk.app.forEach(id => {
                 const key = `app/${id}`;
                 const hit = prices[key];
-                if (hit && hit.lowest) lowsBefore[key] = { lowest: hit.lowest, lowAt: hit.lowAt, lowOriginAt: hit.lowOriginAt };
+                if (!hit) return;
+                lowsBefore[key] = {};
+                LOW_FIELDS.forEach(f => { if (hit[f] != null) lowsBefore[key][f] = hit[f]; });
             });
             mergeRegionPrices(aug, steam);
-            // Aug 这次没拿到（额度用完 / 429 冷却 / 网络失败）时，Steam 现价仍要更新，
-            // 但不能把缓存里已有的史低冲掉 —— 否则刷新一次就把 7 天的史低缓存全洗没了。
-            if (!augRaw) {
+            // 把缓存里的史低搬回合并结果
+            chunk.app.forEach(id => {
+                const key = `app/${id}`;
+                const cur = aug[key], before = lowsBefore[key];
+                if (!cur || !before) return;
+                if (cur.noPrice || cur.regionLocked) return;
+                LOW_FIELDS.forEach(f => {
+                    if (cur[f] == null && before[f] != null) cur[f] = before[f];
+                });
+                if (cur.prevLow && !prevLowValid(cur)) {
+                    cur.prevLow = null;
+                    cur.prevForLow = null;
+                    cur.prevCheckedAt = 0;
+                }
+                if (cur.xhhMetaFor && cur.xhhMetaFor !== lowKeyOf(cur)) clearXhhMeta(cur);
+            });
+            // Aug 响应里完全没有出现的 appid
+            if (augAsked && Object.keys(augRaw).length) {
+                const askedAt = Date.now();
                 chunk.app.forEach(id => {
                     const key = `app/${id}`;
-                    const old = prices[key], cur = aug[key], before = lowsBefore[key];
-                    if (!old || !cur || cur.lowest || !before) return;
-                    cur.lowest = before.lowest;
-                    if (before.lowAt) cur.lowAt = before.lowAt;
-                    if (before.lowOriginAt) cur.lowOriginAt = before.lowOriginAt;
-                    if (old.lowAtReal) cur.lowAtReal = old.lowAtReal;
+                    const cur = aug[key];
+                    if (!cur || key in augRaw) return;
+                    cur.augCheckedAt = askedAt;
                 });
             }
             const keys = chunk.app.map(id => `app/${id}`);
@@ -2246,12 +2266,14 @@
                 Object.keys(aug).forEach(key => {
                     const old = prices[key];
                     const next = aug[key];
-                    // 原史低必须跨批次/跨会话留住 —— 数据源一旦收录新低，lowest 就被覆盖，
-                    // 原史低信息在它那边已经没了。
-                    if (old && old.prevLow && !next.prevLow) next.prevLow = old.prevLow;
-                    // 删掉了「上一份 lowest 更贵就当原史低」的本地兜底：
-                    // 那只是我们自己上一次观测到的价，不等于历史最低档，用它冒充原史低就是编数据。
-                    // 原史低只认价格历史里真实存在的上一档（小黑盒 history / ITAD history）。
+                    if (old && old.prevLow && !next.prevLow && next.lowest && next.lowest.price) {
+                        const bound = old.prevForLow || lowKeyOf(old);
+                        if (bound && bound === lowKeyOf(next)) {
+                            next.prevLow = old.prevLow;
+                            next.prevForLow = bound;
+                            if (Number.isFinite(old.prevCheckedAt)) next.prevCheckedAt = old.prevCheckedAt;
+                        }
+                    }
                     next.savedAt = now;
                     next.newLow = markNewLow(next);
                 });
@@ -2259,10 +2281,51 @@
                 refresh();
             };
             commit();
+            if (useAug && augAsked) {
+                const promoIds = [];
+                chunk.app.forEach(id => {
+                    const key = `app/${id}`;
+                    const e = aug[key];
+                    if (!e || !e.current || !e.lowest || !e.lowest.price) return;
+                    if (!(Number(e.current.cut) > 0)) return;
+                    if (!isCurrentBelowLowest(e)) return;
+                    const at = Number(e.promoCheckedAt) || 0;
+                    if (at > 0 && Date.now() - at < LOW_ACTIVE_TTL) return;
+                    promoIds.push(id);
+                });
+                if (promoIds.length) {
+                    const promoAt = Date.now();
+                    promoIds.forEach(id => {
+                        const e = aug[`app/${id}`];
+                        if (e) e.promoCheckedAt = promoAt;
+                    });
+                    augGate()
+                        .then(() => fetchPrices({ app: promoIds }, country))
+                        .then(d => {
+                            if (gen !== generation || !d) return;
+                            let changed = false;
+                            promoIds.forEach(id => {
+                                const key = `app/${id}`;
+                                const e = aug[key];
+                                const raw = d[key];
+                                const lo = raw && raw.lowest;
+                                if (!e || !lo || !lo.price) return;
+                                e.lowest = lo;
+                                e.lowCheckedAt = Date.now();
+                                if (Number.isFinite(raw.lowAt)) {
+                                    e.lowAt = raw.lowAt;
+                                    e.lowAtReal = true;
+                                    e.lowOriginAt = raw.lowOriginAt;
+                                }
+                                e.newLow = markNewLow(e);
+                                changed = true;
+                            });
+                            if (changed) { commit(); }
+                        })
+                        .catch(() => {});
+                }
+            }
             queueXhhPrevLows(aug, country, gen);
-            // 在这里 await 住了整条通道：包价补史低要过 augGate（起始间隔 120ms，下限 80ms），
-            // 通道等它的这段时间里下一批完全不动。改成后台跑 —— 和小黑盒史低一样不阻塞下一批。
-            // 两边都只在「还没有 lowest」时才写入，谁先到谁填，不会互相覆盖。
             if (needAug) {
                 attachPackageLows(chunk, country, aug, gen)
                     .then(() => { if (gen === generation) refresh(); })
@@ -2387,8 +2450,6 @@
         const scroller = scrollHostOf(host || document.querySelector(ROW_SELECTOR));
         if (!scroller) return false;
         if (barPointerDown && box.isConnected) return true;
-        // 汇总条固定挂在滚动容器最上方（第一个子节点），和以前一致：
-        // 不按页头位置插入，否则网页版会被排到页头下方、客户端与网页版结构不一致。
         if (box.parentElement !== scroller || scroller.firstElementChild !== box) scroller.insertBefore(box, scroller.firstChild);
         return true;
     }
@@ -2447,8 +2508,6 @@
         }
         return body;
     }
-    // body 里拆成两段：前面是持久的史低开关槽位，后面是每次重写的统计文本。
-    // 开关必须放在重写范围之外 —— 见 buildLowToggle 的注释。
     function summaryParts(box) {
         const body = summaryBody(box);
         let slot = body.querySelector(":scope > .shc-low-slot");
@@ -2498,7 +2557,8 @@
         box.style.backgroundImage = image;
     }
     const SALE_URL = "https://partner.steamgames.com/doc/marketing/upcoming_events?l=schinese";
-    const SALE_KEY = `steamHistorySalesV6_${IS_ZH ? "zh" : "en"}`;
+    const SALE_VERSION = 6;
+    const SALE_KEY = `steamHistorySalesV${SALE_VERSION}_${IS_ZH ? "zh" : "en"}`;
     const SALE_TTL = CACHE_TTL.sales;
     const SALE_FAIL_TTL = CACHE_TTL.salesFail;
     const SEASON_LABELS = { "冬季": T.winter, "春季": T.spring, "夏日": T.summer, "夏季": T.summer, "秋季": T.autumn };
@@ -2654,10 +2714,6 @@
         if (!discountTimer) discountTimer = setInterval(tickDiscountTexts, 1e3);
         if (!discountPlaceTimer) discountPlaceTimer = setInterval(updateDiscountTimes, 3e3);
     }
-    // 史低筛选必须走声明式 CSS。虚拟列表是「先测量新行、再触发回调」，
-    // 靠 JS 事后在行上打标记永远慢一拍：新行在被标记之前会先以原生样式露出，
-    // 滚动时行的显隐来回翻转，容器高度跟着抖动，列表就断成几截。
-    // 规则只在史低名单变化时重写（textContent 比对），不会每帧重写。
     let lowFilterStyle = null;
     let anchorVariants = 1;
     const lowIdSet = new Set();
@@ -2670,10 +2726,6 @@
         const r = link && keyOfHref(link.href);
         return r ? r.id : null;
     }
-    // 返回 "1"（史低）/ "0"（确认非史低）/ ""（还认不出，交给 :has() 兜底规则判定）。
-    // 只要认不出就标成"非史低"，结果向上滚动时行内的链接正被 React 换掉的那一瞬间，
-    // 已经确认过的史低行会被降级隐藏 —— 就是肉眼看到的「项目短暂丢失」。
-    // 现在：认不出就保持原状（已确认的史低行保持显示），从未确认过的行才留给 :has() 兜底。
     function markRowLow(row, knownId) {
         if (!lowOnly) return "";
         const id = knownId === undefined ? rowAppId(row) : knownId;
@@ -2719,9 +2771,7 @@
     let drawerSpacerGeom = null;
     const drawerData = new Map;
     let drawerDataCountry = "";
-    let prefetchSig = "";              // 抽屉预取去重签名（本币国家变化时重置）
-    // 原生外观抽屉行：骨架克隆自真实原生行；探针失败后 nativeLookOk 置 false，本页退回自渲染。
-    // 声明放在这里（而不是渲染函数附近）是为了避开 TDZ —— 价格流回补时可能早于渲染代码块执行。
+    let prefetchSig = "";
     let nativeTplPlain = null;
     let nativeTplCut = null;
     let nativeCartBtnProto = null;
@@ -2737,69 +2787,61 @@
         if (ownMode) {
             lowMarkedVersion = -1;
         } else if (lowOnly) {
-          try {
-            if (!lowFilterStyle) {
-                // 紧跟脚本基础样式之后：基础样式已经被 keepStyleAfterNative 压在最后一张原生样式表后面，
-                // 筛选规则跟着它就不会被后到的原生样式表反超。
-                // 拿不到挂载点也不能 return：下面还要切 body.shc-low-only，
-                // 早退就等于「抽屉关不掉」。
-                const parent = (styleNode && styleNode.parentNode) || document.head || document.documentElement;
-                if (parent) {
-                    lowFilterStyle = document.createElement("style");
-                    parent.insertBefore(lowFilterStyle, styleNode ? styleNode.nextSibling : null);
+            try {
+                if (!lowFilterStyle) {
+                    const parent = (styleNode && styleNode.parentNode) || document.head || document.documentElement;
+                    if (parent) {
+                        lowFilterStyle = document.createElement("style");
+                        parent.insertBefore(lowFilterStyle, styleNode ? styleNode.nextSibling : null);
+                    }
                 }
-            }
-            const nextIds = new Set();
-            for (const { key, id } of wishlistIds.values()) {
-                const info = prices[key];
-                if (!info || !isAtHistoricalLow(info.lowest, info.current)) continue;
-                nextIds.add(id);
-            }
-            let changed = nextIds.size !== lowIdSet.size;
-            if (!changed) for (const id of nextIds) if (!lowIdSet.has(id)) { changed = true; break; }
-            if (changed) {
-                lowIdSet.clear();
-                nextIds.forEach(id => lowIdSet.add(id));
-                lowSetVersion++;
-            }
+                const nextIds = new Set();
+                for (const { key, id } of wishlistIds.values()) {
+                    const info = prices[key];
+                    if (!info || !isAtHistoricalLow(info.lowest, info.current)) continue;
+                    nextIds.add(id);
+                }
+                let changed = nextIds.size !== lowIdSet.size;
+                if (!changed) for (const id of nextIds) if (!lowIdSet.has(id)) { changed = true; break; }
+                if (changed) {
+                    lowIdSet.clear();
+                    nextIds.forEach(id => lowIdSet.add(id));
+                    lowSetVersion++;
+                }
 
-            const anchors = [];
-            const anchorOf = id => anchorVariants > 1
-                ? [ `a[href*="/app/${id}/"]`, `a[href$="/app/${id}"]`, `a[href*="/app/${id}?"]`, `a[href*="/app/${id}#"]` ]
-                : [ `a[href*="/app/${id}/"]` ];
+                const anchors = [];
+                const anchorOf = id => anchorVariants > 1
+                    ? [ `a[href*="/app/${id}/"]`, `a[href$="/app/${id}"]`, `a[href*="/app/${id}?"]`, `a[href*="/app/${id}#"]` ]
+                    : [ `a[href*="/app/${id}/"]` ];
 
-            const anchored = new Set();
-            for (const row of document.querySelectorAll(ROW_SELECTOR)) {
-                if (anchors.length >= 160) break;
-                const id = rowAppId(row);
-                if (id == null || !lowIdSet.has(id) || anchored.has(id)) continue;
-                anchored.add(id);
-                anchors.push(...anchorOf(id));
-            }
-            const rules = [ `body.shc-low-only :is(${ROW_SELECTOR})[data-shc-low="0"] { display: none !important; }` ];
-            if (anchors.length) {
-                rules.push(`body.shc-low-only :is(${ROW_SELECTOR}):not([data-shc-low]):not(:has(${anchors.join(",")})) { display: none !important; }`);
-            }
-            const rule = rules.join("\n");
-            if (lowFilterStyle && lowFilterStyle.textContent !== rule) lowFilterStyle.textContent = rule;
-
-            markAllRowsLow();
-            // 自检：史低行必须要么带上标记、要么能被 :has() 锚点命中，否则就是会被误隐藏。
-            // 命中不了说明 Steam 的 app 链接不是规范形式，永久升到 4 变体并重建。
-            if (anchorVariants === 1 && lowIdSet.size) {
+                const anchored = new Set();
                 for (const row of document.querySelectorAll(ROW_SELECTOR)) {
+                    if (anchors.length >= 160) break;
                     const id = rowAppId(row);
-                    if (id == null || !lowIdSet.has(id)) continue;
-                    if (row.getAttribute("data-shc-low") === "1") continue;
-                    if (row.matches(`:has(a[href*="/app/${id}/"])`)) continue;
-                    anchorVariants = 4;
-                    return syncLowOnly();
+                    if (id == null || !lowIdSet.has(id) || anchored.has(id)) continue;
+                    anchored.add(id);
+                    anchors.push(...anchorOf(id));
                 }
+                const rules = [ `body.shc-low-only :is(${ROW_SELECTOR})[data-shc-low="0"] { display: none !important; }` ];
+                if (anchors.length) {
+                    rules.push(`body.shc-low-only :is(${ROW_SELECTOR}):not([data-shc-low]):not(:has(${anchors.join(",")})) { display: none !important; }`);
+                }
+                const rule = rules.join("\n");
+                if (lowFilterStyle && lowFilterStyle.textContent !== rule) lowFilterStyle.textContent = rule;
+
+                markAllRowsLow();
+                if (anchorVariants === 1 && lowIdSet.size) {
+                    for (const row of document.querySelectorAll(ROW_SELECTOR)) {
+                        const id = rowAppId(row);
+                        if (id == null || !lowIdSet.has(id)) continue;
+                        if (row.getAttribute("data-shc-low") === "1") continue;
+                        if (row.matches(`:has(a[href*="/app/${id}/"])`)) continue;
+                        anchorVariants = 4;
+                        return syncLowOnly();
+                    }
+                }
+            } catch (e) {
             }
-          } catch (e) {
-            // 筛选规则挂不上 / 规则串构建失败都不能连累下面的 body 类切换，
-            // 否则 lowOnly 翻转了而抽屉显隐没变 —— 就是「按钮卡住，切不回去」。
-          }
         } else if (lowMarkedVersion !== -1) {
             lowMarkedVersion = -1;
         }
@@ -2817,10 +2859,6 @@
             const target = r.target;
             const el = target && target.nodeType === 1 ? target : target && target.parentElement;
             const row = el && el.closest ? el.closest(ROW_SELECTOR) : null;
-            // 虚拟列表会复用行节点：换游戏时只改 href / 换掉行内的链接元素。
-            // 标记是行上的属性，不会自己跟着变，必须在观察器回调里（渲染之前）同步重打，
-            // 否则会有一帧把非史低游戏显示在史低抽屉里。
-            // characterData（Steam 改折扣文本等）与行的身份无关，不重标记。
             if (row && lowOnly && r.type !== "characterData") markRowLow(row);
             if (r.type !== "childList") continue;
             const added = r.addedNodes;
@@ -2951,9 +2989,6 @@
         pass();
         [150, 400, 800, 1500].forEach(ms => setTimeout(pass, ms));
     }
-    // 自愈：切换后校验 body 上的类与 lowOnly 是否一致，不一致就补同步。
-    // 汇总栏被 React 重建、或 renderSummary 在 getSummaryBox() 处早退时，
-    // 抽屉会「关不掉」—— lowOnly 已经是 false，但 body.shc-low-only 还挂着。
     let lowToggleVerify = 0;
     function verifyLowOnly(attempt = 0) {
         clearTimeout(lowToggleVerify);
@@ -2993,13 +3028,11 @@
     }
 
     const ROW_DATA_VERSION = 5;
-    const rowDataKeyOf = country => `steamRowDataV5_${String(country).toUpperCase()}_${IS_ZH ? "zh" : "en"}`;
+    const rowDataKeyOf = country => `steamRowDataV${ROW_DATA_VERSION}_${String(country).toUpperCase()}_${IS_ZH ? "zh" : "en"}`;
     let rowDataBucket = null, rowDataBucketKey = "", rowDataDirty = false;
     function rowDataStore(country) {
         const key = rowDataKeyOf(country);
         if (rowDataBucket && rowDataBucketKey === key) return rowDataBucket;
-        // 切桶前先把上一桶未落盘的改动写掉：首屏兜底桶 → 本币桶切换时，
-        // 直接换引用会丢掉 debounce 窗口里攒的一次写入。
         if (rowDataDirty) writeRowDataNow();
         const entry = store.readEntry(key);
         rowDataBucket = entry && entry.value && typeof entry.value === "object" ? entry.value : {};
@@ -3007,10 +3040,7 @@
         return rowDataBucket;
     }
     function writeRowData(appid, shaped, country) {
-        // 展示数据按「账号本币国家」分桶：原生价格栏要显示 Steam 账号本币，
-        // 不能按史低查询国家（currentCountry）存，否则切国家后币种会跟着变。
         const native = nativeStoreCountry();
-        // 过期批次（按别的国家拉的）不能写进当前本币桶，否则会把错币种的 priceText 落盘。
         if (country && String(country).toLowerCase() !== native) return;
         const bucket = rowDataStore(native);
         bucket[String(appid)] = Object.assign({ t: Date.now() }, shaped);
@@ -3018,6 +3048,7 @@
         flushRowData();
     }
     function writeRowDataNow() {
+        if (cacheWiped) return;
         if (!rowDataDirty || !rowDataBucketKey) return;
         rowDataDirty = false;
         try { store.write(rowDataBucketKey, rowDataBucket); } catch (_) {}
@@ -3069,8 +3100,6 @@
             added: null,
             free: !!it.is_free,
             comingSoon: !!it.is_coming_soon,
-            // 能不能加购只看「有没有可购买的购买项」，不能看 comingSoon：
-            // 预购游戏未发售，但有购买项（¥198），Steam 愿望单里照样能加购。
             buyable: !!po && !it.is_free && Number(po.final_price_in_cents) > 0
                 && (Number(po.packageid) > 0 || Number(po.bundleid) > 0),
             slug: it.store_url_path || `app/${appid}`
@@ -3228,7 +3257,6 @@
     const RE_ADDED = /添加时间|\badded\b/i;
     const RE_CART = /购物车|\bcart\b/i;
     const RE_REMOVE = /移除|\bremove\b/i;
-    // 「在购物车中」既是原生链接文案也是我们加购后写的文案，必须一起认。
     const RE_IN_CART = /在购物车|已在购物车|查看购物车|in\s*cart/i;
     const RE_PRICE = /[¥$€£₽]\s?[\d.,]+|\d+[.,]\d{2}/;
     const RE_PCT = /^-\s*\d+\s*%$|^\d+\s*%\s*off$/i;
@@ -3278,8 +3306,6 @@
     function sanitizeNativeClone(root) {
         root.querySelectorAll(".shc-price, .shc-release-discount-time, .shc-discount-time, .shc-row-countdown")
             .forEach(n => n.remove());
-        // 移动端给卡片加的行模板类会留在原生行上，克隆进来会把桌面行的 grid-template-rows
-        // 换成移动端那套（行被撑高、错位），必须一起清掉。
         root.classList.remove("shc-mobile-price-card");
         root.querySelectorAll(".shc-mobile-price-card").forEach(n => n.classList.remove("shc-mobile-price-card"));
         const KILL = /^(data-index|data-shc.*|data-spc.*|data-rfd.*|id|aria-describedby|draggable)$/;
@@ -3359,16 +3385,11 @@
             if (cls) b.className = cls;
             b.type = "button";
             b.textContent = name;
-            // 抽屉里的标签只是装饰：原生按钮是按 tag id 跳转的，我们只有名字，
-            // 接原生会跳到别的游戏的标签页、按名字搜商店也不准。统一降级成不可交互的展示元素。
             decorateTagChip(b);
             box.appendChild(b);
         });
     }
 
-    // 把一个标签胶囊降级成纯装饰元素：不可聚焦、不可点击、不带任何脚本动作。
-    // 必须在 wireDelegation() 之后调用 —— 它会把原生控件标上 data-shc-deleg，
-    // 不清掉的话 bindDrawerActions 还是会替它触发原生 React 的跳转。
     function decorateTagChip(chip) {
         if (!chip || chip.dataset.shcTagDeco === "1") return;
         chip.dataset.shcTagDeco = "1";
@@ -3387,7 +3408,6 @@
         chip.setAttribute("aria-hidden", "true");
     }
 
-    // 标签胶囊：原生是按 tag id 跳转，我们只有名字 —— 抽屉里一律降级成装饰元素。
     function markTagButtons(row) {
         const lab = [ ...row.querySelectorAll("*") ]
             .find(n => !n.children.length && RE_TAGS.test((n.textContent || "").trim()));
@@ -3522,8 +3542,6 @@
         }
 
         const buttons = [ ...row.querySelectorAll("button") ];
-        // 原生「在购物车中」是 <a href="/cart/"> 链接，不是 button；必须一并纳入，
-        // 否则漏打 data-shc-act，点击会掉进「打开商店页」兜底而不是进购物车。
         if (!buttons.some(b => RE_CART.test(b.textContent || ""))) {
             [ ...row.querySelectorAll('[role="button"], a[href*="/cart"], a[href*="cart/"]') ]
                 .filter(b => !b.querySelector("button") && !b.querySelector('a[href*="/app/"]') && !isDragHandle(b))
@@ -3567,7 +3585,7 @@
         if (info && slot && anchor) {
             const state = info.regionLocked ? "locked" : "price";
 
-            const mobile = steamMobileLayout(row) ?? isMobileUI();
+            const mobile = mobileLayoutOf(row);
             const price = createPriceElement(info, state, mobile);
             price.dataset.sig = state === "price" ? priceSignature(info) : state;
             price.dataset.layoutVersion = String(priceLayoutVersion);
@@ -3618,9 +3636,6 @@
         return [ ...row.querySelectorAll("*") ].find(isCard) || null;
     }
 
-    // 读样式表给史低块的右边距（忽略我们写进去的内联值），按行宽缓存，断点变了才重读。
-    // 史低块右边通常摆着原生价格块（折扣徽标 + 现价），那条 margin-right 是它们之间的呼吸位，
-    // 钉边时必须以它为基数叠加修正量，绝不能直接写死 0。
     function baseMarginRightOf(price, sig) {
         if (price._shcBaseMarginSig === sig && typeof price._shcBaseMarginRight === "number") {
             return price._shcBaseMarginRight;
@@ -3634,10 +3649,6 @@
         return base;
     }
 
-    // 移动端：倒计时和史低块必须共用同一条右边缘，且都不许超出卡片内容区。
-    // mid / lower 两格的内边距、原生残留内容、以及历史上那条 margin-right:6px 都会让两者差几个像素，
-    // 看上去就是「史低块没右对齐、略微超出」。这里按实测把两者钉到同一条线，越界的往里收。
-    // 史低抽屉的行和完整愿望单的列表行共用这一套，保证两处倒计时落在同一个位置。
     function pinCountdownRightEdge(row, cd) {
         const card = row.querySelector(".Panel") || row;
         const cs = getComputedStyle(card);
@@ -3670,14 +3681,9 @@
         if (!row || !row.isConnected) return;
         const cd = row.querySelector(".shc-row-countdown");
         if (!cd) return;
-        const mobile = steamMobileLayout(row) ?? isMobileUI();
-        // 好友愿望单 / 非登录的抽屉行没有「我的类别」行：倒计时必须和列表行一样落在 mid 格右端
-        // （添加时间正下方、史低块正上方），不分断点 —— 宽屏三列网格以前被判成桌面态而左对齐，
-        // 列表行和抽屉行就会一个靠右一个靠左。
+        const mobile = mobileLayoutOf(row);
         const noCategory = !directLabelOf(row, CATEGORY_LABEL_RE);
         const rightAlign = mobile || noCategory;
-        // 快路：落点、行宽、断点都没变就什么都不做。这条路径每秒/每帧都会被重跑
-        // （ResizeObserver + rAF + 超时 + 每个渲染分片），不加快路就是一遍遍量测，巨量愿望单上把主线程占满。
         const cdSig = `${Math.round(row.getBoundingClientRect().width)}|${mobile ? 1 : 0}|${noCategory ? 1 : 0}`;
         const settled = cd.dataset.shcCdMode === "mid" && cd.parentElement && cd.parentElement !== row;
         if (settled && cd._shcCdSig === cdSig && (!rightAlign || cd._shcPinSig === cdSig)) return;
@@ -3692,7 +3698,6 @@
             cd.style.alignSelf = "center";
 
             cd.style.margin = rightAlign ? "0 0 0 auto" : "0";
-            // 宿主是块容器时 inline 级盒子的 margin-left:auto 不生效，必须用块级 flex 才靠得过去
             if (rightAlign) cd.style.display = "flex";
         };
 
@@ -3740,7 +3745,7 @@
         if (!price) return;
 
         if (price.dataset.shcPlaced === "1" && price.parentElement && price.parentElement.dataset.shcLower === "1") return;
-        if (!(steamMobileLayout(row) ?? isMobileUI())) return;
+        if (!(mobileLayoutOf(row))) return;
         const card = drawerCardGrid(row);
         const lower = card && [ ...card.children ]
             .find(n => /\blower\b/.test(getComputedStyle(n).gridArea || ""));
@@ -3762,8 +3767,6 @@
             alignDrawerCountdown(row);
         });
     }
-    // 原生行会因封面/字体加载、窄屏断点切换而二次重排，倒计时是按坐标写的，必须跟着重算。
-    // 用 ResizeObserver 盯行本身：尺寸一变（含宽度变化引起的网格重排）就重新对齐。
     let drawerCdObserver = null;
     function observeDrawerCountdowns(rows) {
         if (!drawerCdObserver) {
@@ -3898,7 +3901,6 @@
         document.addEventListener("click", e => {
             const target = e.target;
             if (!target || !target.closest || !target.closest("#shc-own-drawer")) return;
-            // 用户标签是纯装饰：点击什么都不该发生（不能跳标签页、也不能落到「打开商店页」兜底）。
             if (target.closest("#shc-own-drawer .shc-tag-deco")) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -4059,6 +4061,7 @@
         const host = rowsHost();
         if (!host && !drawerSpacer) return false;
         ensureDrawer();
+        syncDrawerCoverSize();
         if (!drawerScroller) drawerScroller = findDrawerScroller(host);
         if (!drawerSpacer && host) drawerSpacer = findDrawerSpacer(host);
         if (!drawerSpacer) return false;
@@ -4128,10 +4131,6 @@
         lowIdsCache = { sig: sig, ids: ids };
         return ids;
     }
-    // 汇总栏上已经写着「N 项史低中」，抽屉点开就该有 N 行 —— 不能先空着等网络。
-    // 行展示数据（名称 / 标签 / 评测）没到时先用占位骨架上屏：同一套原生骨架 + 正确的
-    // 封面直链 + 正确的史低块与倒计时，视觉上和最终行一致；真实数据回来后按签名原地替换。
-    // 占位数据绝不写进 drawerData，否则 fetchDrawerData 会以为已经有数据、跳过请求。
     function placeholderDrawerData(id) {
         const item = wishlistIds.get(`app/${id}`);
         const info = prices[`app/${id}`] || null;
@@ -4170,6 +4169,19 @@
 
         if (!drawerQueueTimer) drawerFlushRows();
     }
+    function coverImgOf(root) {
+        if (!root) return null;
+        return root.querySelector(".shc-row-capsule img")
+            || root.querySelector('a[href*="/app/"] img')
+            || root.querySelector("img");
+    }
+    function reuseLoadedCover(existing, fresh) {
+        const oldImg = coverImgOf(existing);
+        const newImg = coverImgOf(fresh);
+        if (!oldImg || !newImg || oldImg === newImg) return;
+        if ((oldImg.getAttribute("src") || "") !== (newImg.getAttribute("src") || "")) return;
+        newImg.replaceWith(oldImg);
+    }
     function renderDrawerRowById(id) {
         let d = drawerData.get(id);
         if (!d) {
@@ -4185,6 +4197,7 @@
         if (existing) {
             if (existing.isConnected && existing.dataset.sig === sig) return false;
             const fresh = renderDrawerRow(d);
+            reuseLoadedCover(existing, fresh);
             fresh.dataset.sig = sig;
             if (existing.isConnected) existing.replaceWith(fresh);
             else drawerList.appendChild(fresh);
@@ -4231,10 +4244,6 @@
             }
         }
         if (drawerQueue.length) {
-            // 还在排队：只把新行交给 ResizeObserver。
-            // 但对齐不能只等排空 —— 巨量愿望单上价格一批批回来，队列会被反复填满，
-            // 排空那一刻可能一直不来，新行就永远停在「倒计时贴左、史低块还在购买区」的中间态。
-            // 所以再加一个时间闸：最多每 300ms 对齐一次。
             observeDrawerCountdowns(drawerList.querySelectorAll(".shc-low-row:not([data-shc-cd-observed])"));
             const now = performance.now();
             if (now - drawerLastAlignAt >= 300) {
@@ -4291,9 +4300,6 @@
                 if (row && row.isConnected) row.remove();
                 drawerRows.delete(id);
             }
-            // 队列不能整队清空：价格一批批回来时史低列表一直在变，
-            // 每次都清空就等于每批只画得出一两行（实测 30 秒才 32 行）。
-            // 只剔除已经不在史低列表里的排队项，其余继续按原顺序渲染。
             drawerQueue = drawerQueue.filter(id => keep.has(id));
             drawerQueued = new Set(drawerQueue);
             if (!ids.length) {
@@ -4388,8 +4394,73 @@
         drawerUpdate();
     }
 
+    // ---- 抽屉封面尺寸跟随原生愿望单行 ----
+    function syncDrawerCoverSize() {
+        if (!drawerEl) return;
+        const src = nativeRows()[0];
+        if (!src || !src.isConnected) return;
+        const img = src.querySelector('a[href*="/app/"] img')
+            || src.querySelector(".search_result_row img") || src.querySelector("img");
+        if (!img) return;
+        const r = img.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) return;
+        const w = Math.round(r.width), h = Math.round(r.height);
+        if (drawerEl.style.getPropertyValue("--shc-cover-w") !== `${w}px`
+            || drawerEl.style.getPropertyValue("--shc-cover-h") !== `${h}px`) {
+            drawerEl.style.setProperty("--shc-cover-w", `${w}px`);
+            drawerEl.style.setProperty("--shc-cover-h", `${h}px`);
+        }
+    }
+
+    // ---- 原生「详细 / 简洁」视图切换适配 ----
+    let nativeViewSig = null;
+    function nativeViewSignature() {
+        const row = nativeRows()[0];
+        if (!row || !row.isConnected) return null;
+        const kids = [ ...row.children ].filter(n => !/shc-/.test(n.className || ""));
+        const cs = getComputedStyle(row);
+        const panel = row.querySelector("div.Panel") || row;
+        const areas = getComputedStyle(panel).gridTemplateAreas || "";
+        return [ kids.length, cs.display,
+            String(cs.gridTemplateColumns || "").slice(0, 48),
+            areas.replace(/\s+/g, "") ].join("|");
+    }
+    function rebuildDrawerForViewMode() {
+        if (!lowOnly || !drawerOwnMode) return;
+        nativeViewSig = nativeViewSignature();
+        nativeTplPlain = nativeTplCut = nativeCartBtnProto = null;
+        nativeIndex = null;
+        invalidateSteamMobile();
+        syncDrawerCoverSize();
+        drawerRebuildForLayout();
+    }
+    function checkNativeViewChange() {
+        if (!lowOnly || !drawerOwnMode) return;
+        const sig = nativeViewSignature();
+        if (!sig) return;
+        if (nativeViewSig === null) { nativeViewSig = sig; return; }
+        if (sig === nativeViewSig) return;
+        nativeViewSig = sig;
+        nativeTplPlain = nativeTplCut = nativeCartBtnProto = null;
+        nativeIndex = null;
+        invalidateSteamMobile();
+        syncDrawerCoverSize();
+        drawerRebuildForLayout();
+    }
+
+    if (!IS_CART_PAGE) {
+        document.addEventListener("change", ev => {
+            const t = ev.target;
+            if (!t || (t.name || "").toLowerCase() !== "viewmode") return;
+            if (!lowOnly || !drawerOwnMode) return;
+            setTimeout(rebuildDrawerForViewMode, 120);
+            setTimeout(rebuildDrawerForViewMode, 420);
+        }, true);
+    }
+
     function drawerWatchdog() {
         if (!lowOnly || !drawerOwnMode) return;
+        checkNativeViewChange();
         const alive = !!(drawerEl && drawerEl.isConnected)
             && document.body.classList.contains("shc-low-own-drawer");
         if (alive) return;
@@ -4405,23 +4476,15 @@
             if (drawerShow()) drawerUpdate();
         } catch (e) {  }
     }
-    setInterval(drawerWatchdog, 1500);
+    if (!IS_CART_PAGE) setInterval(drawerWatchdog, 1500);
 
     function toggleLowOnlyDrawer() {
         lowOnly = !lowOnly;
         invalidateFilteredView();
-        // 关键：类切换不能依赖 renderSummary()。它在 getSummaryBox() 返回 null 时会直接 return，
-        // syncLowOnly() 就不执行 —— lowOnly 已经翻转而 body.shc-low-only 还挂着，
-        // 视觉上抽屉永远关不掉，再点一次又翻回去，这就是「按钮卡住」。
         syncLowOnly();
         if (!lowOnly) {
             drawerUnmount();
-            // 抽屉期间原生行被 paintRow 早退，行里可能还留着打开抽屉那一刻的价格块
-            // （移动端 .compact/.mobile-info 落点、.side 落点、_shcPlacedOk 乐观锁）。
-            // 不先清掉就重画，放大窗口后残留块会被 flex 挤成竖排逐字换行。
             resetNativePricePlacements();
-            // 抽屉开着期间视口变过：原生行当时被 paintRow 早退跳过了（自建抽屉模式下不碰原生行），
-            // 基线却已经更新。这里补一次重排，否则收起抽屉后要再拉一次窗口才恢复自适应。
             if (lastLayoutSig !== null && paintedLayoutSig !== lastLayoutSig) relayoutRows(lastLayoutSig);
             renderSummary();
             verifyLowOnly();
@@ -4440,6 +4503,7 @@
                 drawerMountFails = 0;
                 bindDrawerScroll();
                 bindDrawerActions();
+                checkNativeViewChange();
                 drawerUpdate();
             }
         }
@@ -4726,27 +4790,26 @@
         checkedCountCache = { checked: checkedIds.size, wish: wishlistIds.size, value: checked };
         return checked;
     }
+    function resetProgressCompletion() {
+        clearTimeout(progressCompletionTimer);
+        progressCompletionTimer = null;
+        progressCompleted = false;
+    }
     function updateCollectionProgress() {
         const total = Math.max(expectedCount, wishlistIds.size);
         const busy = !!(collecting || draining || pendingIds.size > 0 || xhhInflight > 0);
         if (!total) {
-            clearTimeout(progressCompletionTimer);
-            progressCompletionTimer = null;
-            progressCompleted = false;
+            resetProgressCompletion();
             return collecting ? setProgress(T.loadingWishlist, true) : setProgress(T.backToTop, false);
         }
         const checked = Math.min(countChecked(), total);
 
         if (!serverWishlistReady) {
-            clearTimeout(progressCompletionTimer);
-            progressCompletionTimer = null;
-            progressCompleted = false;
+            resetProgressCompletion();
             return setProgress(T.loadingWishlist, true);
         }
         if (checked < total) {
-            clearTimeout(progressCompletionTimer);
-            progressCompletionTimer = null;
-            progressCompleted = false;
+            resetProgressCompletion();
             return setProgress(T.checked(checked, total), true);
         }
         if (!progressCompleted) {
@@ -4781,7 +4844,6 @@
             queuePrices();
             renderSummary();
         } catch {} finally {
-            // 只有当前这一轮能结束「未就绪」；切国家时旧轮次的 finally 不能替新一轮放行
             if (run === generation) serverWishlistReady = true;
             collecting = Math.max(0, collecting - 1);
             if (isFilteredView()) queuePrices();
@@ -4887,10 +4949,12 @@
         return best || link;
     }
     let measureCtx = null;
+    let measureRange = null;
     function alignToPriceLine(el, leaf, box) {
         measureCtx = measureCtx || document.createElement("canvas").getContext("2d");
+        measureRange = measureRange || document.createRange();
         const lineRect = node => {
-            const range = document.createRange();
+            const range = measureRange;
             range.selectNodeContents(node);
             const rects = [ ...range.getClientRects() ].filter(r => r.width > 1 && r.height > 1);
             return rects[0] || node.getBoundingClientRect();
@@ -4932,8 +4996,101 @@
         }
         return null;
     }
+    function lockedTagInfoOf(row) {
+        const tagLabel = [ ...row.querySelectorAll("*") ]
+            .find(n => !n.children.length && RE_TAGS.test((n.textContent || "").trim()));
+        const tagRow = tagLabel && tagLabel.parentElement;
+        const tagChip = tagRow && [ ...tagRow.querySelectorAll('button, a, [role="button"]') ]
+            .find(b => !b.closest(".shc-price") && (b.textContent || "").trim());
+        return { tagRow, tagChip };
+    }
+    function nativeTagRight(tagRow) {
+        if (!tagRow || !tagRow.isConnected) return null;
+        let right = null;
+        for (const b of tagRow.querySelectorAll('button, a, [role="button"]')) {
+            if (b.closest(".shc-price") || !(b.textContent || "").trim()) continue;
+            const r = b.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            if (right == null || r.right > right) right = r.right;
+        }
+        return right;
+    }
+    function alignLockedChip(el) {
+        const hostRow = el.parentElement;
+        if (!hostRow || !hostRow.isConnected) return;
+        const row = (el._shcRow && el._shcRow.isConnected) ? el._shcRow : (hostRow.closest(ROW_SELECTOR) || null);
+        let tagRow = el._shcTagRow;
+        if (!tagRow || !tagRow.isConnected || (row && !row.contains(tagRow))) {
+            tagRow = row ? lockedTagInfoOf(row).tagRow : null;
+            el._shcTagRow = tagRow;
+        }
+        const tagRight = nativeTagRight(tagRow);
+        const rs = getComputedStyle(hostRow);
+        const flexRow = /flex/.test(rs.display) && /^row/.test(rs.flexDirection);
+        if (flexRow) {
+            if (el.style.position === "absolute") {
+                el.style.position = el.style.top = el.style.right = el.style.transform = "";
+                restoreHostStyles(el);
+            }
+            el.style.margin = "";
+            el.style.marginLeft = "auto";
+            el.style.flex = "0 0 auto";
+            el.style.marginRight = "";
+            const rr = hostRow.getBoundingClientRect();
+            const dx = tagRight != null && rr.width > 0 ? Math.round(rr.right - tagRight) : 0;
+            if (dx > 1) el.style.marginRight = `${dx}px`;
+            return;
+        }
+        else {
+            noteHostStyle(el, hostRow, [ "position" ]);
+            if (rs.position === "static") hostRow.style.position = "relative";
+            el.style.marginLeft = "";
+            el.style.marginRight = "";
+            el.style.flex = "";
+            const rr = hostRow.getBoundingClientRect();
+            const shift = tagRight != null && rr.width > 0
+                ? Math.max(0, Math.round(rr.right - tagRight)) : 0;
+            el.style.position = "absolute";
+            el.style.top = "50%";
+            el.style.right = `${shift}px`;
+            el.style.transform = "translateY(-50%)";
+            el.style.margin = "0";
+        }
+    }
+    function placeLockedBlock(el, row) {
+        const releaseLabel = directLabelOf(row, RELEASE_LABEL_RE);
+        const releaseGroup = releaseLabel && releaseLabel.parentElement;
+        if (!releaseGroup || releaseGroup === row) return false;
+        const reviewLabel = directLabelOf(row, RE_REVIEW);
+        const reviewGroup = reviewLabel && reviewLabel.parentElement;
+        let hostRow = releaseGroup;
+        if (reviewGroup && reviewGroup !== releaseGroup) {
+            for (let n = releaseGroup; n && n !== row; n = n.parentElement) {
+                if (n.contains(reviewGroup)) { hostRow = n; break; }
+            }
+        }
+        const { tagRow } = lockedTagInfoOf(row);
+        el.className = "shc-price locked shc-lock-chip";
+        el.removeAttribute("style");
+        el._shcRow = row;
+        el._shcTagRow = tagRow;
+        el.style.color = "#e74c3c";
+        hostRow.appendChild(el);
+        alignLockedChip(el);
+        return true;
+    }
+    let lockedAlignRaf = 0;
+    function scheduleLockedChipAlign() {
+        if (lockedAlignRaf) return;
+        lockedAlignRaf = requestAnimationFrame(() => {
+            lockedAlignRaf = 0;
+            document.querySelectorAll(".shc-price.locked.shc-lock-chip").forEach(el => {
+                if (el.isConnected) alignLockedChip(el);
+            });
+        });
+    }
     function insertPriceLine(row, link, info, state) {
-        const mobile = steamMobileLayout(row) ?? isMobileUI();
+        const mobile = mobileLayoutOf(row);
         const el = createPriceElement(info, state, mobile);
         el.dataset.sig = state === "price" ? priceSignature(info) : state;
         el.dataset.layoutVersion = String(priceLayoutVersion);
@@ -4941,6 +5098,7 @@
         const host = rowHost(row, anchor);
         const leaf = findPriceLeaf(row, false);
         const item = leaf && priceRowItem(row, leaf);
+        if (state === "locked" && placeLockedBlock(el, row)) return;
         if (mobile) {
             el.classList.add("mobile-info");
             const card = cardGridOf(row, leaf || item || anchor, true);
@@ -4962,16 +5120,16 @@
             const inserted = el.getBoundingClientRect();
 
             const parent = item.parentElement;
-            const leafW = (findPriceLeaf(item, true) || leaf || item).getBoundingClientRect().width || 0;
+            const itemLeaf = findPriceLeaf(item, true) || leaf;
+            const leafW = (itemLeaf || item).getBoundingClientRect().width || 0;
             const noRoom = parent.clientWidth > 0 && inserted.width + leafW + 40 > parent.clientWidth + 1;
             if (host.getBoundingClientRect().height > before + 1
-                || inserted.width < 64
-                || (inserted.width < 40 && inserted.height > 90)
+                || inserted.width < 40
                 || noRoom) {
                 el.remove();
                 el.classList.remove("side");
             } else {
-                alignToPriceLine(el, findPriceLeaf(item, true) || leaf, parent);
+                alignToPriceLine(el, itemLeaf, parent);
                 return;
             }
         }
@@ -5088,8 +5246,6 @@
         }
         return { line, label };
     }
-    // 单元格是否被「别人」占着。必须忽略我们自己的倒计时元素和原生的空包装 div：
-    // 否则元素一落进去，下一轮就被判成占用而挪走，再下一轮又挪回来 —— 倒计时反复横跳的根因。
     function nodeHasForeignContent(node, self) {
         if (!node) return false;
         if (node.nodeType === 3) return (node.nodeValue || "").trim() !== "";
@@ -5105,8 +5261,6 @@
         if (!cell) return false;
         return [ ...cell.childNodes ].some(node => nodeHasForeignContent(node, self));
     }
-    // 落点锁：位置一旦选定，只要宿主还在、元素还在宿主里，就不再改位置。
-    // 移动端的三种落点都是流式排版（交给网格/弹性布局），不依赖坐标，重排时无需重算。
     function lockDiscountPlace(el, row, host, mode, mobile) {
         el._shcPlace = { row, host, mode, mobile: !!mobile };
     }
@@ -5138,22 +5292,19 @@
         el._shcCategoryLine = line;
         el._shcMidCell = null;
         el._shcMobileAnchor = null;
-        lockDiscountPlace(el, row, line, "category", steamMobileLayout(row) ?? isMobileUI());
+        lockDiscountPlace(el, row, line, "category", mobileLayoutOf(row));
         return true;
     }
 
     function placeDiscountInMidCell(el, row, force) {
         if (!row) return false;
-        const mobile = steamMobileLayout(row) ?? isMobileUI();
+        const mobile = mobileLayoutOf(row);
         if (!force && !mobile) return false;
         const card = row.querySelector("div.Panel") || (getComputedStyle(row).display === "grid" ? row : null);
         if (!card) return false;
         const mid = [ ...card.children ]
             .find(n => /(^|\s)mid(\s|$)/.test(getComputedStyle(n).gridArea || ""));
         if (!mid) return false;
-        // mid 被原生内容占着就别硬塞，交给后面的兜底分支。
-        // 自己的倒计时和原生的空包装 div 都不算占用 —— 否则元素一落进去，下一轮就被判成
-        // 占用而挪走，再下一轮又挪回来（倒计时反复横跳的根因）。
         if (!force && cellOccupiedByOthers(mid, el)) return false;
         el.style.position = "static";
         el.style.left = el.style.top = el.style.height = el.style.right = "";
@@ -5233,7 +5384,6 @@
     }
 
     let steamMobileCache = new WeakMap;
-    // 过渡态读到的 grid-template-areas 会被钉在 WeakMap 里，resize / 重排时必须 invalidateSteamMobile()。
     function steamMobileLayout(row) {
         if (!row) return null;
         const cached = steamMobileCache.get(row);
@@ -5248,6 +5398,7 @@
         return result;
     }
     function invalidateSteamMobile() { steamMobileCache = new WeakMap; }
+    function mobileLayoutOf(row) { return steamMobileLayout(row) ?? isMobileUI(); }
     const DISCOUNT_PURCHASE_STYLES = [ "position", "paddingTop" ];
     function restoreDiscountPurchase(el) {
         const saved = el._shcDiscountPurchase;
@@ -5281,6 +5432,10 @@
             if (el) removeDiscountTime(el);
             return;
         }
+        const commit = () => {
+            el.dataset.end = String(current.discountEndsAt);
+            paintDiscountTime(el);
+        };
         const releaseLabel = directLabelOf(row, RELEASE_LABEL_RE);
         const releaseRow = releaseLabel && releaseLabel.parentElement;
         const categoryLabel = directLabelOf(row, CATEGORY_LABEL_RE);
@@ -5298,8 +5453,6 @@
             el = document.createElement("span");
             el.className = "shc-discount-time shc-release-discount-time";
         } else if (mobile && discountPlaceAlive(el, row, mobile)) {
-            // 落点已锁定（移动端三种落点都是流式排版，不依赖坐标）：只刷字体和文字，
-            // 绝不重新选落点 —— 每次行刷新都重排就是倒计时在 mid / 封面 / lower 之间横跳的原因。
             const locked = discountPartElements(el);
             const source = categoryLabel || releaseLabel || priceHost || cartHost;
             if (source) {
@@ -5307,8 +5460,7 @@
                 copyDiscountTextStyle(locked.label, source);
                 copyDiscountTextStyle(locked.value, (releaseLabel && releaseLabel.nextElementSibling) || source);
             }
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
+            commit();
             return;
         }
         restoreDiscountPurchase(el);
@@ -5343,20 +5495,17 @@
         el._shcWeakPlace = false;
         el._shcPlace = null;
         if (placeDiscountOnCategoryLine(el, row)) {
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
+            commit();
             return;
         }
 
         if (!categoryLabel && placeDiscountInMidCell(el, row, true)) {
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
+            commit();
             return;
         }
         if (mobile) {
             if (placeDiscountInMidCell(el, row, !categoryLabel) || placeMobileDiscount(el, row)) {
-                el.dataset.end = String(current.discountEndsAt);
-                paintDiscountTime(el);
+                commit();
                 return;
             }
             const lower = priceHost && priceHost.parentElement;
@@ -5373,13 +5522,11 @@
 
                 el._shcWeakPlace = true;
                 lockDiscountPlace(el, row, lower, "lower", true);
-                el.dataset.end = String(current.discountEndsAt);
-                paintDiscountTime(el);
+                commit();
                 return;
             }
             el.style.display = "none";
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
+            commit();
             return;
         }
         if (cartHost) {
@@ -5426,16 +5573,14 @@
                 }
                 if (hostStyle.display.includes("grid")) el.style.gridColumn = "1 / -1";
             }
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
+            commit();
             return;
         }
         if (priceHost) {
             if (el.parentElement !== priceHost || priceHost.firstElementChild !== el) {
                 priceHost.insertBefore(el, priceHost.firstChild);
             }
-            el.dataset.end = String(current.discountEndsAt);
-            paintDiscountTime(el);
+            commit();
             return;
         }
         noteHostStyle(el, releaseRow, [ "position" ]);
@@ -5450,10 +5595,9 @@
         el.style.left = `${Math.max(0, labelRect.left - releaseRect.left)}px`;
         el.style.top = `${Math.round(top * 100) / 100}px`;
         el.style.height = `${height}px`;
-        el.dataset.end = String(current.discountEndsAt);
-        paintDiscountTime(el);
+        commit();
     }
-    function fillPriceElement(div, info, state, mobile) {
+    function fillPriceElement(div, info, state, mobile, fmt) {
         const compact = mobile ? " compact" : "";
         if (state === "locked") {
             div.className = `shc-price locked${compact}`;
@@ -5466,63 +5610,61 @@
         const atLow = isAtHistoricalLow(info.lowest, info.current);
         const stateCls = newLow ? " at-low" : (atLow || plain) ? " at-historical-low" : "";
         div.className = `shc-price${compact}${stateCls}`;
+        const priceText = fmt || formatPrice;
         const line = (cls, label, entry) => {
             if (!entry || !entry.price) return "";
             const cut = Number(entry.cut) > 0 ? `-${entry.cut}%` : "";
-            return `<span class="${cls}">${label}${formatPrice(entry.price.amount, entry.price.currency)}${cut ? ` <span class="shc-discount">${cut}</span>` : ""}</span>`;
+            return `<span class="${cls}">${label}${priceText(entry.price.amount, entry.price.currency)}${cut ? ` <span class="shc-discount">${cut}</span>` : ""}</span>`;
         };
         if (newLow) {
             const below = isCurrentBelowLowest(info);
             const newEntry = below ? info.current : (info.lowest || info.current);
-            const oldEntry = below ? info.lowest : info.prevLow;
+            const oldEntry = below ? info.lowest : prevLowOf(info);
             const oldLine = oldEntry ? line("shc-mobile-currentline", T.oldLow, oldEntry) : "";
             div.innerHTML = line("shc-mobile-lowline", T.newLow, newEntry) + oldLine;
         } else {
-            div.innerHTML = line("shc-mobile-lowline", T.lowest, info.lowest)
-                + line("shc-mobile-currentline", T.current, info.current);
+            const lowLine = (info.lowest && info.lowest.price)
+                ? line("shc-mobile-lowline", T.lowest, info.lowest)
+                : (info.lowFailed ? `<span class="shc-mobile-lowline shc-low-failed">${T.lowFailed}</span>` : "");
+            div.innerHTML = lowLine + line("shc-mobile-currentline", T.current, info.current);
         }
     }
-    function createPriceElement(info, state, mobile) {
+    function createPriceElement(info, state, mobile, fmt) {
         const div = document.createElement("div");
-        fillPriceElement(div, info, state, mobile);
+        fillPriceElement(div, info, state, mobile, fmt);
         return div;
     }
 
     const PRICE_BASE_CLASSES = [ "shc-price", "locked", "at-low", "at-historical-low", "compact" ];
-    function reusePriceBlock(el, info, state, sig) {
+    function reusePriceBlock(el, info, state, sig, fmt) {
         if (!el.isConnected || !el.parentElement) return false;
         if (el.dataset.layoutVersion !== String(priceLayoutVersion)) return false;
+        if ((state === "locked") !== el.classList.contains("locked")) return false;
         const keep = [ ...el.classList ].filter(c => PRICE_BASE_CLASSES.indexOf(c) < 0);
-        fillPriceElement(el, info, state, el.classList.contains("mobile-info"));
+        fillPriceElement(el, info, state, el.classList.contains("mobile-info"), fmt);
         if (keep.length) el.classList.add(...keep);
         el.dataset.sig = sig;
         return true;
     }
     function priceSignature(info) {
         const part = entry => entry && entry.price ? `${entry.price.amount}|${entry.price.currency}|${entry.cut || 0}` : "";
-        return `${part(info.lowest)}|${part(info.current)}|${part(info.prevLow)}|${info.newLow ? 1 : 0}`;
+        return `${part(info.lowest)}|${part(info.current)}|${part(prevLowOf(info))}|${info.newLow ? 1 : 0}|${info.lowFailed ? 1 : 0}`;
     }
     function rowState(info) {
         if (!info || info.noPrice) return "";
         if (info.regionLocked) return "locked";
         return hasAnyPrice(info) ? "price" : "";
     }
-    // 判定价格块落点是否错位；整行宽的块只可能是 fallback 降级落点，原生价格栏就位后必须重建。
     function misplacedPrice(el, row, link) {
         const rowW = row.getBoundingClientRect().width;
         if (!rowW) return false;
         const host = el.parentElement;
         if (!host) return false;
         const rect = el.getBoundingClientRect();
-        // 竖排塌陷：宽度塌到几十像素、高度却是正常两行价格块的好几倍。
-        // flex 宿主没余量时 .side/.mobile-info 会被压成窄条，word-break 让文字逐字换行。
-        // 这类块必须重建，不能再因为 class 是 .side/.mobile-info 就无条件豁免。
         if (rect.width < 40 && rect.height > 90) return true;
         if (rect.width < 80 && rect.height > Math.max(90, rect.width * 2)) return true;
-        // 落点类型与当前原生布局不一致：抽屉关掉/窗口放大后，行里可能还残留着
-        // 移动端落点的 .mobile-info（或桌面布局里的 .side）。这类块必须按当前布局重建，
-        // 不能因为 class 名带 mobile-info/.side 就放行。
-        const wantMobile = steamMobileLayout(row) ?? isMobileUI();
+        if (el.classList.contains("locked")) return false;
+        const wantMobile = mobileLayoutOf(row);
         if (el.classList.contains("mobile-info") !== !!wantMobile) return true;
 
         if (!el.classList.contains("mobile-info") && rect.width > rowW * .7) {
@@ -5549,10 +5691,6 @@
             r = link && keyOfHref(link.href);
         }
         if (!r) return;
-        // 史低抽屉里 DOM 中约 80 行、可见只有 4~10 行，其余全被筛选规则隐藏。
-        // 隐藏行既不需要价格块，也不需要走原生价格门禁 / 落点量测 ——
-        // 实测它们仍会走到 getComputedStyle(row).display（强制样式重算），
-        // 是滚动期 paintRow 4296 次调用里最没意义的一大半。
         if (lowOnly && markRowLow(row, r.id) !== "1") {
             const stale = row.querySelector(".shc-price");
             if (stale) {
@@ -5574,21 +5712,18 @@
         const discountInfo = info && (info.current || (info.regionLocked ? info : null));
         const needDiscount = !!(discountInfo && Number(discountInfo.cut) > 0
             && Number.isFinite(discountInfo.discountEndsAt) && discountInfo.discountEndsAt > Date.now());
-        if (needDiscount || row.querySelector(".shc-release-discount-time")) {
-            if (scrolling) {
-            } else {
-                const discStamp = `${r.key}#${needDiscount ? discountInfo.discountEndsAt : "none"}#${priceLayoutVersion}`;
-                const nowD = performance.now();
-                if (row._shcDiscStamp !== discStamp || nowD - (row._shcDiscAt || 0) > 1000) {
-                    syncRowDiscountTime(row, info);
-                    row._shcDiscStamp = discStamp;
-                    row._shcDiscAt = nowD;
-                }
+        if (!scrolling && (needDiscount || row.querySelector(".shc-release-discount-time"))) {
+            const discStamp = `${r.key}#${needDiscount ? discountInfo.discountEndsAt : "none"}#${priceLayoutVersion}`;
+            const nowD = performance.now();
+            if (row._shcDiscStamp !== discStamp || nowD - (row._shcDiscAt || 0) > 1000) {
+                syncRowDiscountTime(row, info);
+                row._shcDiscStamp = discStamp;
+                row._shcDiscAt = nowD;
             }
         }
         const state = rowState(info);
 
-        if (!scrolling && (!state || !(steamMobileLayout(row) ?? isMobileUI()))) {
+        if (!scrolling && (!state || !(mobileLayoutOf(row)))) {
             row.querySelectorAll(".shc-mobile-price-card").forEach(card => card.classList.remove("shc-mobile-price-card"));
         }
         const existing = row.querySelector(".shc-price");
@@ -5602,8 +5737,7 @@
         if (state !== "locked" && !existing && !row._shcNativeBypass && (lowOnly || getComputedStyle(row).display !== "none")) {
             if (nativeWaiters.has(row)) return;
 
-            if (nativeWaiters.size >= MAX_NATIVE_WAITERS) {  }
-            else { waitNativeThenPaint(row); return; }
+            if (nativeWaiters.size < MAX_NATIVE_WAITERS) { waitNativeThenPaint(row); return; }
         }
         const sig = state === "price" ? priceSignature(info) : state;
         const stamp = sig + "#" + priceLayoutVersion;
@@ -5622,8 +5756,6 @@
                 row._shcPlacedAt = now;
                 row._shcDirty = false;
                 if (ok) return;
-                // 复查明确判定错位：清空重建预算，保证坏落点一定能再修一次，
-                // 不会被连续 3 次重建上限永久钉死在竖排状态（400ms 限频本身就防了死循环）。
                 row._shcRebuilds = 0;
                 knownMisplaced = true;
             } else {
@@ -5633,9 +5765,6 @@
             }
         }
         if (existing) {
-            // 复用旧块的落点、只换内容：省掉整段落点量测（实测占 insertPriceLine 的绝大部分耗时）。
-            // 但「已判定错位」时禁止复用 —— 否则封面图下方的 fallback 块只换内容、不换落点，
-            // 会被 _shcPlacedOk=true 再次钉死，这正是数量过多时错位不自愈的原因。
             if (!knownMisplaced && reusePriceBlock(existing, info, state, sig)) {
                 row._shcPlacedOk = true;
                 row._shcPlacedAt = performance.now();
@@ -5661,9 +5790,6 @@
         insertPriceLine(row, link, info, state);
         if (needDiscount && !scrolling) syncRowDiscountTime(row, info);
     }
-    // 外部 DOM 改动后，标记受影响行需要复查落点。
-    // 只打脏标记、不直接作废缓存：真正的复查在 paintRow 里按 400ms 限频，
-    // 否则滚动时每帧都会对每个可见行强制同步布局一次。
     let dirtyRows = null;
     function addDirtyRow(row) {
         if (!dirtyRows) {
@@ -5675,8 +5801,6 @@
         }
         dirtyRows.add(row);
     }
-    // 我们为了落点会改宿主行/容器的内联样式（flex-wrap、position、overflow…），
-    // 元素被移除或重插时必须还原，否则残留样式会逐次累积，表现为排版慢慢漂移。
     function noteHostStyle(el, host, props) {
         const list = el._shcHostStyles || (el._shcHostStyles = []);
         if (list.some(item => item.host === host)) return;
@@ -5702,17 +5826,12 @@
     const deferredRows = new Set();
     let deferredQueued = false;
 
-    // 原生价格栏未就绪时先等，避免价格块落到封面下方；超时后照常绘制。
     const NATIVE_WAIT_MS = 1200;
     const MAX_NATIVE_WAITERS = 12;
     const nativeWaiters = new Map();
 
-    // 原生价格栏：行内 app 链接里出现价格文本（货币 / 折扣）。
-    // 必须限定在 app 链接内 —— 放宽到整行会把 Steam 的折扣徽章（"-50%"）当成价格栏已就绪。
-    // 隐藏行（史低筛选掉的）不必等 —— 它们本来就不显示。
     function rowNativePriceReady(row) {
-        if (lowOnly && row.getAttribute("data-shc-low") === "1") {  }
-        else if (row.offsetParent === null) return true;
+        if (!(lowOnly && row.getAttribute("data-shc-low") === "1") && row.offsetParent === null) return true;
         const links = row.querySelectorAll('a[href*="/app/"]');
         for (const a of links) {
             if (a.closest(".shc-price")) continue;
@@ -5736,7 +5855,6 @@
             clearNativeWait(row);
             if (!row.isConnected || row.querySelector(".shc-price")) return;
             row._shcPaintE = -1;
-            // 放行时必须绕过门禁，否则 paintRow 看到还没有 .shc-price 会再次挂等待，永远画不出来
             row._shcNativeBypass = true;
             try { paintRow(row); } finally { row._shcNativeBypass = false; }
         };
@@ -5754,7 +5872,6 @@
         w.mo = new MutationObserver(check);
 
         w.mo.observe(row, { childList: true, subtree: true });
-        // 超时兜底：确实没有原生价格的行（免费 / 未发售 / 锁区）不能一直空着
         w.timer = setTimeout(settle, NATIVE_WAIT_MS);
         nativeWaiters.set(row, w);
         check();
@@ -5811,6 +5928,7 @@
     }
 
     function flushRowsChunked() {
+        const token = ++flushToken;
         const all = [ ...document.querySelectorAll(ROW_SELECTOR) ];
 
         const vh = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -5825,6 +5943,7 @@
         const rows = [ ...near, ...far ];
         let i = 0;
         const step = () => {
+            if (token !== flushToken) return;
             paintEpoch++;
 
             const end = Math.min(i + 2, rows.length);
@@ -5833,6 +5952,7 @@
         };
         step();
     }
+    let flushToken = 0;
     let paintQueued = false;
     function paintVisibleRows() {
         if (paintQueued) return;
@@ -5840,9 +5960,6 @@
         requestAnimationFrame(() => {
             paintQueued = false;
             paintEpoch++;
-            // 虚拟列表会复用行节点，新行未必经过 IntersectionObserver（只有防抖的 syncRows 才 observe），
-            // 只画 visibleRows 会漏掉大半行——真机实测首屏 13 行里只有 3 行画上了价格。
-            // 不滚动时仍然全量重绘：命中缓存的行会走早退分支，成本很低。
             const rows = [ ...document.querySelectorAll(ROW_SELECTOR) ];
             if (!scrolling) { rows.forEach(paintRow); return; }
 
@@ -5860,7 +5977,7 @@
             near.forEach(paintRow);
         });
     }
-    const rowObserver = new IntersectionObserver(entries => {
+    const rowObserver = IS_CART_PAGE ? null : new IntersectionObserver(entries => {
         entries.forEach(e => {
             if (e.isIntersecting) {
                 visibleRows.add(e.target);
@@ -5870,6 +5987,7 @@
         });
     }, { rootMargin: "300px 0px" });
     function observeRows() {
+        if (!rowObserver) return;
         document.querySelectorAll(ROW_SELECTOR).forEach(row => {
             if (observedRows.has(row)) return;
             observedRows.add(row);
@@ -5998,8 +6116,6 @@
         progressCompleted = false;
         checkedCountCache = { checked: -1, wish: -1, value: 0 };
         if (progressCompletionTimer) { clearTimeout(progressCompletionTimer); progressCompletionTimer = null; }
-        // 重置时不再隐藏按钮：保留在原地切回「正在加载愿望单…」并继续转圈，
-        // 否则切国家/重载的瞬间右下角按钮会闪掉一下。
         setProgress(T.loadingWishlist, true);
         loadPriceCache();
         document.querySelectorAll(".shc-price").forEach(e => {
@@ -6048,7 +6164,6 @@
     let relayoutSettleTimer = 0;
     let relayoutLateTimer = 0;
     let relayoutFinalTimer = 0;
-    // 断点切换必须作废原生行落点：移动端残留块在桌面 flex 行里会被挤成竖排。
     function relayoutRows(sig) {
         priceLayoutVersion++;
         invalidateSteamMobile();
@@ -6057,9 +6172,6 @@
             const row = el.closest(ROW_SELECTOR);
             if (row && !row.closest("#shc-own-drawer")) countdownRows.add(row);
         });
-        // 作废原生行的旧落点，否则移动端残留的价格块会在桌面 flex 行里
-        // 被挤成竖排（宽度塌到十几像素、文字逐字换行）。
-        // 必须在收集 countdownRows 之后：重置会摘掉倒计时节点，反序会拿到空集合。
         resetNativePricePlacements();
         countdownRows.forEach(row => paintRow(row));
         paintVisibleRows();
@@ -6073,8 +6185,6 @@
                 row._shcPlacedOk = undefined;
                 row._shcDirty = true;
                 row._shcPlacedAt = 0;
-                // 同时作废帧内去重戳：否则 paintVisibleRows 的 rAF 若与本次复查同属一个 epoch，
-                // paintRow 会在最开头直接早退，下面的落点复查根本跑不到。
                 row._shcPaintE = -1;
 
                 row._shcRebuilds = 0;
@@ -6086,12 +6196,9 @@
         clearTimeout(relayoutLateTimer);
         clearTimeout(relayoutFinalTimer);
         relayoutSettleTimer = setTimeout(forceRecheck, 320);
-        // 分批重建可能比 320ms 更慢；nativeWait 超时上限 1200ms。再补一次覆盖 late 窗口。
         relayoutLateTimer = setTimeout(forceRecheck, 1000);
 
         relayoutFinalTimer = setTimeout(forceRecheck, 1800);
-        // 抽屉开着时 paintRow 对原生行早退，原生行并没有按新签名重排过 —— 不记账，
-        // 收起抽屉时就不知道还要补一次（见 toggleLowOnlyDrawer）。
         if (!(lowOnly && drawerOwnMode)) paintedLayoutSig = sig;
     }
     const scheduleHarvest = debounce(() => {
@@ -6102,8 +6209,6 @@
     function applyViewportMode() {
         invalidateMobileUI();
         invalidateSteamMobile();
-        // 视口变了就补一次落点复查（右边缘钉边 / 移动端纵向位置都要重量），
-        // 放在早退之前：普通 resize 不会切断点，但同样需要重新对齐。
         scheduleDiscountPlaces();
         const mobile = isMobileUI();
         const sig = viewportLayoutSig();
@@ -6167,6 +6272,7 @@
         loadPriceCache();
         applyViewportMode();
         window.addEventListener("resize", debounce(applyViewportMode, 250));
+        window.addEventListener("resize", scheduleLockedChipAlign, { passive: true });
 
         window.addEventListener("scroll", noteScroll, { capture: true, passive: true });
         startCollection();
@@ -6179,19 +6285,14 @@
             if (barNode && barNode.dataset.ready === "1" && !barNode.isConnected) insertSummary(barNode, rowsHost());
             if (bulkCartButton && !bulkCartButton.isConnected) updateBulkCartButton();
             const external = records.filter(r => !isOwnRecord(r));
-            if (external.length) handleExternalRecords(external);
-            // 滚进来的行必须立刻补画价格，否则要等下一批价格提交才上屏（表现为"加载很慢"）。
-            // paintVisibleRows 自带 rAF 合并，命中缓存的行会早退，每帧只多十几次廉价判断。
-            if (external.length) paintVisibleRows();
-
-            if (external.some(r => r.type === "childList" || r.type === "attributes")) scheduleHarvest();
-
-            if (external.length) scheduleDiscountPlaces();
+            if (external.length) {
+                handleExternalRecords(external);
+                paintVisibleRows();
+                if (external.some(r => r.type === "childList" || r.type === "attributes")) scheduleHarvest();
+                scheduleDiscountPlaces();
+                if (document.querySelector(".shc-price.locked.shc-lock-chip")) scheduleLockedChipAlign();
+            }
         }).observe(document.body, {
-            // 不再监听 characterData：body 全树 + 文本节点变更在巨量愿望单的首屏渲染期
-            // 会产生成千上万条 record（React 逐个写文本节点），观察器回调和 records.filter
-            // 都要跟着跑一遍，而行身份、落点、汇总栏全都不依赖纯文本变更。
-            // 行内的价格/折扣文字变化一定伴随 childList（React 换节点）或属性变更，照样能收到。
             childList: true, subtree: true,
 
             attributes: true, attributeFilter: [ "href", "src", "data-appid", "data-index" ]
@@ -6219,7 +6320,6 @@
     }
     let wishlistItemsPromise = null;
 
-    // 价格落点必须在原生样式生效后量；最多等 timeout，超时也照常启动。
     function nativeStylesReady(timeout = 4000) {
         const links = () => [ ...document.querySelectorAll("link[rel~=\"stylesheet\"]") ];
         const pending = () => links().filter(l => !l.sheet && !l.disabled && !l._shcLoaded);
@@ -6239,19 +6339,177 @@
         });
     }
 
-    function startCartEnhancer() {
-        const COUNTRY_CCY = {
-            cn: "CNY", jp: "JPY", kr: "KRW", tw: "TWD", hk: "HKD", sg: "SGD", my: "MYR", th: "THB",
-            vn: "VND", ph: "PHP", id: "IDR", in: "INR", us: "USD", ca: "CAD", mx: "MXN", br: "BRL",
-            ar: "ARS", cl: "CLP", co: "COP", pe: "PEN", gb: "GBP", de: "EUR", fr: "EUR", it: "EUR",
-            es: "EUR", nl: "EUR", pl: "PLN", se: "SEK", no: "NOK", dk: "DKK", fi: "EUR", ch: "CHF",
-            at: "EUR", cz: "CZK", hu: "HUF", ro: "RON", tr: "TRY", ua: "UAH", ru: "RUB", za: "ZAR",
-            au: "AUD", nz: "NZD", il: "ILS", sa: "SAR", ae: "AED", ng: "NGN", kz: "KZT"
+    // ================= 购物车页 =================
+    const CART_RE_REMOVE = /^\s*(移除|Remove)\s*$/i;
+    const CART_PRICE_TEXT = /[¥$€£₽₩₪₹]\s?[\d.,]+|\d+[.,]\d{2}/;
+    const CART_COUNTRY_CCY = {
+        cn: "CNY", jp: "JPY", kr: "KRW", tw: "TWD", hk: "HKD", sg: "SGD", my: "MYR", th: "THB",
+        vn: "VND", ph: "PHP", id: "IDR", in: "INR", us: "USD", ca: "CAD", mx: "MXN", br: "BRL",
+        ar: "ARS", cl: "CLP", co: "COP", pe: "PEN", gb: "GBP", de: "EUR", fr: "EUR", it: "EUR",
+        es: "EUR", nl: "EUR", pl: "PLN", se: "SEK", no: "NOK", dk: "DKK", fi: "EUR", ch: "CHF",
+        at: "EUR", cz: "CZK", hu: "HUF", ro: "RON", tr: "TRY", ua: "UAH", ru: "RUB", za: "ZAR",
+        au: "AUD", nz: "NZD", il: "ILS", sa: "SAR", ae: "AED", ng: "NGN", kz: "KZT"
+    };
+    function cartIsRemoveControl(node) { return CART_RE_REMOVE.test((node.textContent || "").trim()); }
+    function cartLooksLikePrice(node) {
+        if (!node) return false;
+        return !!(node.querySelector('[class*="DiscountBox"], [class*="OriginalPrice"]')
+            || CART_PRICE_TEXT.test(node.textContent || ""));
+    }
+    function cartRows() {
+        const all = [ ...document.querySelectorAll('button, [role="button"], a') ].filter(cartIsRemoveControl);
+        const rows = new Set();
+        const countCache = new Map;
+        const countIn = node => {
+            let n = countCache.get(node);
+            if (n === undefined) {
+                n = [ ...node.querySelectorAll('button, [role="button"], a') ].filter(cartIsRemoveControl).length;
+                countCache.set(node, n);
+            }
+            return n;
         };
-        const GETITEMS = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/";
-        const RE_REMOVE = /^\s*(移除|Remove)\s*$/i;
-        const RE_PRICE_TEXT = /[¥$€£₽₩₪₹]\s?[\d.,]+|\d+[.,]\d{2}/;
+        all.forEach(btn => {
+            let node = btn.parentElement, best = null;
+            while (node && node !== document.body) {
+                if (countIn(node) !== 1) break;
+                best = node;
+                node = node.parentElement;
+            }
+            if (best) rows.add(best);
+        });
+        return [ ...rows ];
+    }
+    function cartRowItem(row) {
+        const links = [ ...row.querySelectorAll("a[href]") ];
+        const cover = links.find(a => a.querySelector("img")) || links[0] || null;
+        const href = cover ? (cover.getAttribute("href") || "") : "";
+        let m = /\/app\/(\d+)/.exec(href);
+        if (m) return { kind: "app", id: m[1] };
+        m = /\/(sub|bundle)\/(\d+)/.exec(href);
+        if (m) {
+            const childIds = [ ...new Set(links
+                .filter(a => !a.querySelector("img"))
+                .map(a => /\/app\/(\d+)/.exec(a.getAttribute("href") || ""))
+                .filter(Boolean).map(x => x[1])) ];
+            return { kind: m[1], id: m[2], childIds: childIds };
+        }
+        return null;
+    }
+    function cartRowAppid(row) {
+        const it = cartRowItem(row);
+        return it ? it.id : null;
+    }
+    function cartPlatformHost(row) {
+        const icon = row.querySelector(
+            'svg[class*="WindowsLogo"], svg[class*="MacOS"], svg[class*="Linux"], svg[class*="SteamOS"], '
+            + 'span[title="Windows"] svg, span[title="Mac"] svg, span[title="Linux"] svg');
+        if (!icon) return null;
+        let node = icon;
+        while (node && node.parentElement && node.parentElement !== row) {
+            const parent = node.parentElement;
+            const hasPriceSibling = [ ...parent.children ].some(c => c !== node && (
+                c.querySelector('[class*="DiscountBox"], [class*="OriginalPrice"]')
+                || CART_PRICE_TEXT.test(c.textContent || "")));
+            if (hasPriceSibling) return node;
+            node = parent;
+        }
+        return null;
+    }
+    function cartTitleHost(row) {
+        const links = [ ...row.querySelectorAll('a[href*="/app/"]') ];
+        const named = links.filter(a => {
+            const t = (a.textContent || "").trim();
+            return t && !CART_PRICE_TEXT.test(t);
+        });
+        if (named.length) {
+            named.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
+            return named[0];
+        }
+        const img = row.querySelector("img[alt]");
+        return img && img.parentElement ? img.parentElement : null;
+    }
+    function cartPriceHost(row) {
+        const iconBox = cartPlatformHost(row);
+        if (!iconBox || !iconBox.parentElement) return null;
+        const sib = iconBox.nextElementSibling;
+        if (!sib || sib.classList.contains("shc-cart-info")) return null;
+        const isPrice = sib.querySelector('[class*="StoreSaleDiscountBox"], [class*="StoreOriginalPrice"]')
+            || CART_PRICE_TEXT.test(sib.textContent || "");
+        return isPrice ? sib : null;
+    }
+    function cartPriceHostOf(wrap) {
+        if (!wrap) return null;
+        const sib = wrap.nextElementSibling;
+        if (sib && !sib.classList.contains("shc-cart-info") && cartLooksLikePrice(sib)) return sib;
+        const parent = wrap.parentElement;
+        if (!parent) return null;
+        for (const n of parent.children) {
+            if (n === wrap || n.classList.contains("shc-cart-info")) continue;
+            if (cartLooksLikePrice(n)) return n;
+        }
+        return null;
+    }
+    function cartDiscountAnchorOf(host) {
+        if (!host) return null;
+        return host.querySelector('[class*="StoreSaleDiscountBox"]') || host;
+    }
+    function cartInfoOf(host) {
+        let node = host && host.parentElement;
+        while (node && node !== document.body) {
+            const wrap = node.querySelector(".shc-cart-info");
+            if (wrap) return wrap;
+            node = node.parentElement;
+        }
+        return null;
+    }
+    function cartAddRemoveHost(row) {
+        const ctrls = [ ...row.querySelectorAll('button, [role="button"], a') ];
+        const rm = ctrls.find(b => cartIsRemoveControl(b));
+        if (!rm) return null;
+        const add = ctrls.find(b => /^\s*(添加|Add)\s*$/i.test((b.textContent || "").trim()));
+        if (add && add !== rm) {
+            let node = rm;
+            while (node && node !== row && !node.contains(add)) node = node.parentElement;
+            if (node && node !== row && node.parentElement) return node;
+        }
+        let node = rm;
+        while (node.parentElement && node.parentElement !== row && node.parentElement.children.length < 2) {
+            node = node.parentElement;
+        }
+        return node.parentElement ? node : null;
+    }
+    function cartAlignCountdown(wrap, host) {
+        if (!wrap || !host || !wrap.isConnected || !host.isConnected) return;
+        const price = wrap.querySelector(".shc-price");
+        if (!price) return;
+        host.style.transform = "";
+        const delta = price.getBoundingClientRect().left - host.getBoundingClientRect().left;
+        if (Number.isFinite(delta)) host.style.transform = `translateX(${Math.round(delta)}px)`;
+    }
+    function cartAlignInfo(wrap) {
+        if (!wrap || !wrap.isConnected) return;
+        const host = cartPriceHostOf(wrap);
+        if (!host) return;
+        const anchor = cartDiscountAnchorOf(host);
+        if (!anchor) return;
+        wrap.style.transform = "";
+        const a = wrap.getBoundingClientRect();
+        const b = anchor.getBoundingClientRect();
+        if (!a.height || !b.height) return;
+        const dy = Math.round((b.top + b.height / 2) - (a.top + a.height / 2));
+        wrap.style.transform = dy ? `translateY(${dy}px)` : "";
+    }
+    function cartAlignAllCountdowns() {
+        document.querySelectorAll(".shc-cart-countdown-host").forEach(host => {
+            const wrap = cartInfoOf(host);
+            if (wrap) cartAlignCountdown(wrap, host);
+        });
+    }
+    function cartAlignAllInfos() {
+        document.querySelectorAll(".shc-cart-info").forEach(cartAlignInfo);
+    }
 
+    function startCartEnhancer() {
         try { mountCartStyle(); } catch (_) {}
 
         function storeCountry() {
@@ -6265,8 +6523,11 @@
             try { return String(GM_getValue("steamHistoryCountry", "cn") || "cn").toLowerCase(); } catch (_) { return "cn"; }
         }
         const country = storeCountry();
-        const currency = COUNTRY_CCY[country] || "CNY";
-        const approx = ZERO_DECIMAL_WIDE.has(currency) || currency === "UAH";
+        // 与愿望单一致：货币优先从 Steam 格式化价格推断，而非按商店国家硬编码
+        const currencyOf = po => {
+            const hit = CURRENCY_TABLE.find(h => h[0].test(po && po.formatted_final_price || ""));
+            return hit ? hit[1] : ((COUNTRIES[country] && COUNTRIES[country].currency) || CART_COUNTRY_CCY[country] || "USD");
+        };
 
         const gmJSON = url => getJSON({ url: url, headers: { Accept: "application/json" }, timeout: 20000 });
 
@@ -6277,15 +6538,18 @@
         })();
         let lowsDirty = false, lowsTimer = 0;
         const flushLows = () => {
+            if (cacheWiped) return;
             if (lowsTimer) return;
             lowsTimer = setTimeout(() => {
                 lowsTimer = 0;
                 if (!lowsDirty) return;
                 lowsDirty = false;
+                if (cacheWiped) return;
                 try { GM_setValue(LOWS_KEY, { v: CACHE_SCHEMA, t: Date.now(), value: lowsStore }); } catch (_) {}
             }, 1200);
         };
         window.addEventListener("pagehide", () => {
+            if (cacheWiped) return;
             if (!lowsDirty) return;
             lowsDirty = false;
             try { GM_setValue(LOWS_KEY, { v: CACHE_SCHEMA, t: Date.now(), value: lowsStore }); } catch (_) {}
@@ -6297,7 +6561,7 @@
                 context: { language: IS_ZH ? "schinese" : "english", country_code: country.toUpperCase() },
                 data_request: { include_basic_info: true, include_release: false, include_all_purchase_options: false }
             };
-            const d = await gmJSON(GETITEMS + "?input_json=" + encodeURIComponent(JSON.stringify(input)));
+            const d = await gmJSON(STEAM_GETITEMS + "?input_json=" + encodeURIComponent(JSON.stringify(input)));
             const out = {};
             ((d && d.response) || {}).store_items?.forEach?.(it => {
                 if (!it || it.item_type !== 0) return;
@@ -6306,8 +6570,9 @@
                 out[it.id] = {
                     name: it.name || "",
                     current: {
-                        price: { amount: Number(po.final_price_in_cents) / 100, currency: currency },
+                        price: { amount: Number(po.final_price_in_cents) / 100, currency: currencyOf(po) },
                         cut: Number(po.discount_pct) > 0 ? Number(po.discount_pct) : 0,
+                        regularCents: Number(po.original_price_in_cents ?? po.final_price_in_cents),
                         discountEndsAt: discountEndMs(po),
                         discountStartsAt: discountStartMs(po)
                     }
@@ -6316,224 +6581,81 @@
             return out;
         }
 
-        async function fetchLow(appid) {
-            const id = String(appid);
-            const hit = lowsStore[id];
-            if (hit && Date.now() - (hit.t || 0) < CACHE_TTL.cartLows) return hit;
-            // 和愿望单共用同一套小黑盒限流保护：冷却中不发请求，也不把失败当成「没史低」缓存下来
+        // 与愿望单共用同一套数据源与限流：augmented 地区 Aug 优先、小黑盒兜底；
+        // 其余地区小黑盒优先、硬失败时 Aug 兜底。货币一律来自 API 响应。
+        async function fetchAugLow(appid) {
+            if (augCoolingDown()) return null;
+            try {
+                await augGate();
+                const d = await fetchPrices({ app: [ Number(appid) ] }, country);
+                const e = d && d[`app/${appid}`];
+                const lo = e && e.lowest;
+                if (!lo || !lo.price) return null;
+                return {
+                    lowest: lo, prev: e.prevLow || null, originAt: e.lowOriginAt,
+                    count: null, pastMin: null, newLow: null, aug: true
+                };
+            } catch (_) { return null; }
+        }
+
+        async function fetchXhhLow(appid, current) {
             if (xhhCoolingDown()) return null;
-            let retryAfterMs = 0;
             try {
                 if (!(await xhhThrottle())) return null;
-                const d = await getJSON({
-                    url: `${XHH_HISTORY}?appid=${appid}&cc=${country}`,
-                    headers: { Accept: "application/json" },
-                    timeout: 20000,
-                    onHeaders: h => {
-                        try {
-                            xhhNoteHeaders(h);
-                            const ra = xhhParseRetryAfter(h);
-                            if (ra > 0) retryAfterMs = ra;
-                        } catch (_) {}
-                    }
-                });
-                xhhNoteDone();
-                if (!d || d.status !== "ok") { xhhNoteBlocked(retryAfterMs); return null; }
-                xhhNoteOk();
-                const r = d.result || {};
-                const li = r.lowest_info;
-                if (!li) return null;
-                const amount = Number(li.price);
-                if (!(amount > 0)) return null;
-                const originAt = Date.parse(li.date);
-                const lowest = {
-                    price: { amount: amount, currency: currency },
-                    cut: Number(li.discount) > 0 ? Number(li.discount) : 0,
-                    approx: approx
+                const parsed = await fetchXhhLowest(Number(appid), country);
+                if (!parsed) return null;
+                const low = refineLowForRegion(parsed.lowest, current, country);
+                return {
+                    lowest: low, prev: parsed.prev || null, originAt: parsed.originAt,
+                    count: parsed.count, pastMin: parsed.pastMin, newLow: parsed.newLow, aug: false
                 };
-                const tol = approx ? 1 : .01;
-                const history = (Array.isArray(r.prices) ? r.prices : [])
-                    .map(p => ({ amount: Number(p && p.price), cut: Number(p && p.discount) > 0 ? Number(p.discount) : 0, at: Number(p && p.date) || 0 }))
-                    .filter(p => p.amount > 0 && p.amount > amount + tol)
-                    .sort((a, b) => a.amount - b.amount);
-                const prev = history.length ? {
-                    price: { amount: history[0].amount, currency: currency },
-                    cut: history[0].cut, approx: approx
-                } : null;
-                const res = { lowest: lowest, prev: prev, originAt: Number.isFinite(originAt) ? originAt : null, t: Date.now() };
-                lowsStore[id] = res;
-                lowsDirty = true;
-                flushLows();
-                return res;
-            } catch (_) { xhhNoteBlocked(retryAfterMs); xhhNoteDone(); return null; }
+            } catch (_) { return null; }
         }
 
-        const fmtPrice = (amount, ccy) => {
-            try {
-                return new Intl.NumberFormat(IS_ZH ? "zh-CN" : "en-US", {
-                    style: "currency", currency: ccy, minimumFractionDigits: ZERO_DECIMAL_WIDE.has(ccy) ? 0 : 2
-                }).format(amount);
-            } catch (_) { return `${ccy} ${amount}`; }
-        };
-
-        function priceBlock(info) {
-            const div = document.createElement("div");
-            const plain = isNoDiscountGame(info);
-            const newLow = !!info.newLow && !plain;
-            const atLow = isAtHistoricalLow(info.lowest, info.current);
-            div.className = "shc-price" + (newLow ? " at-low" : (atLow || plain) ? " at-historical-low" : "");
-            const line = (cls, label, entry) => {
-                if (!entry || !entry.price) return "";
-                const cut = Number(entry.cut) > 0 ? `-${entry.cut}%` : "";
-                const span = document.createElement("span");
-                span.className = cls;
-                span.textContent = label + fmtPrice(entry.price.amount, entry.price.currency);
-                if (cut) {
-                    const c = document.createElement("span");
-                    c.className = "shc-discount";
-                    c.textContent = " " + cut;
-                    span.appendChild(c);
-                }
-                return span;
+        async function fetchLow(appid, current) {
+            const id = String(appid);
+            const curCcy = current && current.price && current.price.currency;
+            // 史低必须能被正确格式化，且币种要和当前价一致；否则宁可提示重新获取。
+            const usable = r => {
+                const lo = r && r.lowest && r.lowest.price;
+                if (!lo || !CURRENCY_SYMBOLS[lo.currency]) return null;
+                if (curCcy && lo.currency !== curCcy) return null;
+                return r;
             };
-            if (newLow) {
-                const below = isCurrentBelowLowest(info);
-                div.appendChild(line("shc-mobile-lowline", T.newLow, below ? info.current : (info.lowest || info.current)));
-                const old = line("shc-mobile-currentline", T.oldLow, below ? info.lowest : info.prevLow);
-                if (old) div.appendChild(old);
+            const hit = usable(lowsStore[id]);
+            if (hit && Date.now() - (hit.t || 0) < CACHE_TTL.cartLows) return hit;
+
+            let xhhBlocked = false;
+            const tryXhh = async () => {
+                // 冷却判断统一由 fetchXhhLow 完成，这里只根据结果标记，避免重复检测。
+                const parsed = await fetchXhhLow(appid, current);
+                if (!parsed) {
+                    if (xhhCoolingDown()) xhhBlocked = true;
+                    return null;
+                }
+                return usable(parsed);
+            };
+
+            const useAug = !!(COUNTRIES[country] && COUNTRIES[country].lowSource === "augmented");
+            let res = null;
+            if (useAug) {
+                res = usable(await fetchAugLow(appid));
+                if (!res) res = await tryXhh();
             } else {
-                const l = line("shc-mobile-lowline", T.lowest, info.lowest);
-                if (l) div.appendChild(l);
-                const c = line("shc-mobile-currentline", T.current, info.current);
-                if (c) div.appendChild(c);
+                // 该地区的史低应由小黑盒提供；被封禁时不要静默回退到 Aug 的错误数据。
+                res = await tryXhh();
+                if (!res && !xhhBlocked) res = usable(await fetchAugLow(appid));
             }
-            return div;
+            if (!res) return xhhBlocked ? { blocked: true } : null;
+            const out = Object.assign({}, res, { t: Date.now() });
+            lowsStore[id] = out;
+            lowsDirty = true;
+            flushLows();
+            return out;
         }
 
-        function countdownText(end, now) {
-            const left = Math.ceil((end - now) / 1000);
-            if (left <= 0) return "";
-            const d = Math.floor(left / 86400);
-            const h = Math.floor(left % 86400 / 3600);
-            const m = Math.floor(left % 3600 / 60);
-            const sec = left % 60;
-            const parts = [];
-            if (d > 0) parts.push(`${d}${IS_ZH ? "天" : "d "}`);
-            if (d > 0 || h > 0) parts.push(`${h}${IS_ZH ? "时" : "h "}`);
-            parts.push(`${m}${IS_ZH ? "分" : "m "}`, `${sec}${IS_ZH ? "秒" : "s"}`);
-            return `${T.discountLeft}${parts.join("")}`;
-        }
-        function paintCountdown(el) {
-            const end = Number(el.dataset.end);
-            const now = Date.now();
-            if (!Number.isFinite(end) || end <= now) { el.remove(); return; }
-            const label = el.querySelector(".shc-discount-label");
-            const value = el.querySelector(".shc-discount-value");
-            const text = countdownText(end, now);
-            const colon = text.indexOf("：") >= 0 ? text.indexOf("：") : text.indexOf(":");
-            const labelText = colon >= 0 ? text.slice(0, colon + 1) : "";
-            const valueText = (colon >= 0 ? text.slice(colon + 1) : text).trim();
-            if (label && label.textContent !== labelText) label.textContent = labelText;
-            if (value && value.textContent !== valueText) value.textContent = valueText;
-            const title = (IS_ZH ? "折扣截止：" : "Discount ends: ") + new Date(end).toLocaleString(IS_ZH ? "zh-CN" : "en-US");
-            if (el.title !== title) el.title = title;
-        }
-
-        const isRemoveControl = node => RE_REMOVE.test((node.textContent || "").trim());
-        function cartRows() {
-            const all = [ ...document.querySelectorAll('button, [role="button"], a') ].filter(isRemoveControl);
-            const rows = new Set();
-            all.forEach(btn => {
-                let node = btn.parentElement, best = null;
-                while (node && node !== document.body) {
-                    const count = [ ...node.querySelectorAll('button, [role="button"], a') ].filter(isRemoveControl).length;
-                    if (count !== 1) break;
-                    best = node;
-                    node = node.parentElement;
-                }
-                if (best) rows.add(best);
-            });
-            return [ ...rows ];
-        }
-        // 行标识：只认「这一行自己的主链接」（封面链接，内含 img），不用行内的子项 /app/ 链接。
-        // 普通行 -> {kind:"app", id}；捆绑包 -> {kind:"sub"|"bundle", id, childIds:[子 appid]}
-        // 以前只认 /app/，bundle 行（主链接 /sub/1175938）整行被跳过，所以捆绑包没有倒计时。
-        function rowItem(row) {
-            const links = [ ...row.querySelectorAll("a[href]") ];
-            const cover = links.find(a => a.querySelector("img")) || links[0] || null;
-            const href = cover ? (cover.getAttribute("href") || "") : "";
-            let m = /\/app\/(\d+)/.exec(href);
-            if (m) return { kind: "app", id: m[1] };
-            m = /\/(sub|bundle)\/(\d+)/.exec(href);
-            if (m) {
-                const childIds = [ ...new Set(links
-                    .filter(a => !a.querySelector("img"))
-                    .map(a => /\/app\/(\d+)/.exec(a.getAttribute("href") || ""))
-                    .filter(Boolean).map(x => x[1])) ];
-                return { kind: m[1], id: m[2], childIds: childIds };
-            }
-            return null;
-        }
-        function rowAppid(row) {
-            const it = rowItem(row);
-            return it ? it.id : null;
-        }
-
-        function priceFromRow(row) {
-            const box = row.querySelector('[class*="StoreSaleDiscountBox"]');
-            const cut = box ? Number((/(\d+)\s*%/.exec((box.textContent || "").trim()) || [])[1] || 0) : 0;
-            const orig = row.querySelector('[class*="StoreOriginalPrice"]');
-            const finalNode = [ ...row.querySelectorAll("*") ]
-                .find(n => !n.children.length && RE_PRICE_TEXT.test((n.textContent || "").trim())
-                    && n !== orig && !(n.className || "").includes("StoreOriginalPrice"));
-            const parse = n => {
-                const t = n && (n.textContent || "").trim();
-                const mm = t && /([\d.,]+)/.exec(t.replace(/[^\d.,]/g, ""));
-                return mm ? Number(mm[1].replace(/,/g, "")) : null;
-            };
-            return { cut: cut > 0 ? cut : 0, final: parse(finalNode), original: parse(orig) };
-        }
-
-        function priceHost(row) {
-            const iconBox = platformHost(row);
-            if (!iconBox || !iconBox.parentElement) return null;
-            const sib = iconBox.nextElementSibling;
-            if (!sib || sib.classList.contains("shc-cart-info")) return null;
-            const isPrice = sib.querySelector('[class*="StoreSaleDiscountBox"], [class*="StoreOriginalPrice"]')
-                || RE_PRICE_TEXT.test(sib.textContent || "");
-            return isPrice ? sib : null;
-        }
-
-        function platformHost(row) {
-            const icon = row.querySelector(
-                'svg[class*="WindowsLogo"], svg[class*="MacOS"], svg[class*="Linux"], svg[class*="SteamOS"], '
-                + 'span[title="Windows"] svg, span[title="Mac"] svg, span[title="Linux"] svg');
-            if (!icon) return null;
-            const RE_PRICE_NODE = /[¥$€£₽₩₪₹]\s?[\d.,]+|\d+[.,]\d{2}/;
-            let node = icon;
-            while (node && node.parentElement && node.parentElement !== row) {
-                const parent = node.parentElement;
-                const hasPriceSibling = [ ...parent.children ].some(c => c !== node && (
-                    c.querySelector('[class*="DiscountBox"], [class*="OriginalPrice"]')
-                    || RE_PRICE_NODE.test(c.textContent || "")));
-                if (hasPriceSibling) return node;
-                node = parent;
-            }
-            return null;
-        }
-        function titleHost(row) {
-            const links = [ ...row.querySelectorAll('a[href*="/app/"]') ];
-            const named = links.filter(a => {
-                const t = (a.textContent || "").trim();
-                return t && !RE_PRICE_TEXT.test(t);
-            });
-            if (named.length) {
-                named.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
-                return named[0];
-            }
-            const img = row.querySelector("img[alt]");
-            return img && img.parentElement ? img.parentElement : null;
-        }
+        // 与愿望单保持一致：只显示货币符号（$、¥、₺…），不要 "US$" / "TRY " 这类前缀。
+        const fmtPrice = formatPrice;
 
         const infoCache = new Map;
         const pending = new Map;
@@ -6542,47 +6664,23 @@
             if (infoCache.has(key)) return Promise.resolve(infoCache.get(key));
             if (pending.has(key)) return pending.get(key);
             const p = (async () => {
-                let base = null, low = null;
-                if (item && item.kind !== "app") {
-                    const pp = priceFromRow(item.row);
-                    let ends = null, starts = null;
-                    if ((item.childIds || []).length) {
-                        const kids = await fetchItems(item.childIds.slice(0, 12)).catch(() => ({}));
-                        const ds = Object.values(kids)
-                            .map(x => x && x.current)
-                            .filter(c => c && Number(c.cut) > 0 && Number.isFinite(c.discountEndsAt));
-                        if (ds.length) {
-                            ends = Math.max(...ds.map(c => c.discountEndsAt));
-                            starts = Math.min(...ds.map(c => c.discountStartsAt || c.discountEndsAt));
-                        }
-                    }
-                    if (pp.final == null) { infoCache.set(key, null); return null; }
-                    base = { current: {
-                        price: { amount: pp.final, currency: currency },
-                        cut: pp.cut, discountEndsAt: ends, discountStartsAt: starts
-                    } };
-
-                    if ((item.childIds || []).length) {
-                        for (const cid of item.childIds.slice(0, 4)) {
-                            const h = await fetchLow(cid);
-                            if (h && (!low || (h.lowest.price.amount < low.lowest.price.amount))) low = h;
-                        }
-                    }
-                } else {
-                    const items = await fetchItems([ appid ]).catch(() => ({}));
-                    base = items[appid];
-                    if (!base || !base.current) { infoCache.set(key, null); return null; }
-                    low = await fetchLow(appid);
-                }
+                const items = await fetchItems([ appid ]).catch(() => ({}));
+                const base = items[appid];
+                if (!base || !base.current) { infoCache.set(key, null); return null; }
+                const low = await fetchLow(appid, base.current);
+                const blocked = !!(low && low.blocked);
+                const lowest = blocked ? null : (low ? low.lowest : null);
                 const info = {
                     current: base.current,
-                    lowest: low ? low.lowest : null,
-                    prevLow: low ? low.prev : null,
-                    lowOriginAt: low ? low.originAt : null,
-                    lowAt: low ? Date.now() : null,
-                    lowAtReal: false
+                    lowest: lowest,
+                    prevLow: !blocked && low && low.lowest === lowest ? low.prev : null,
+                    lowOriginAt: !blocked && low ? low.originAt : null,
+                    lowAt: !blocked && low ? Date.now() : null,
+                    lowAtReal: !!(low && low.aug),
+                    lowFailed: !(lowest && lowest.price)
                 };
-                info.newLow = markNewLow(info);
+                if (low && low.lowest && low.lowest === lowest && !low.aug) bindXhhMeta(info, low);
+                else info.newLow = markNewLow(info);
                 infoCache.set(key, info);
                 return info;
             })().catch(() => { infoCache.set(key, null); return null; });
@@ -6594,84 +6692,15 @@
             const cd = document.createElement("span");
             cd.className = "shc-discount-time shc-release-discount-time";
             cd.dataset.end = String(end);
-            const label = document.createElement("span");
-            label.className = "shc-discount-label";
-            const value = document.createElement("span");
-            value.className = "shc-discount-value";
-            cd.appendChild(label);
-            cd.appendChild(value);
-            paintCountdown(cd);
+            discountPartElements(cd);
+            paintDiscountTime(cd);
             return cd;
         }
 
-        function alignCountdown(wrap, host) {
-            if (!wrap || !host || !wrap.isConnected || !host.isConnected) return;
-            const price = wrap.querySelector(".shc-price");
-            if (!price) return;
-            host.style.transform = "";
-            const delta = price.getBoundingClientRect().left - host.getBoundingClientRect().left;
-            if (Number.isFinite(delta)) host.style.transform = `translateX(${Math.round(delta)}px)`;
-        }
-
-        function cartInfoOf(host) {
-            let node = host && host.parentElement;
-            while (node && node !== document.body) {
-                const wrap = node.querySelector(".shc-cart-info");
-                if (wrap) return wrap;
-                node = node.parentElement;
-            }
-            return null;
-        }
-        function alignAllCountdowns() {
-            document.querySelectorAll(".shc-cart-countdown-host").forEach(host => {
-                const wrap = cartInfoOf(host);
-                if (wrap) alignCountdown(wrap, host);
-            });
-        }
-
-        function looksLikePrice(node) {
-            if (!node) return false;
-            return !!(node.querySelector('[class*="DiscountBox"], [class*="OriginalPrice"]')
-                || RE_PRICE_TEXT.test(node.textContent || ""));
-        }
-        function cartPriceHostOf(wrap) {
-            if (!wrap) return null;
-            const sib = wrap.nextElementSibling;
-            if (sib && !sib.classList.contains("shc-cart-info") && looksLikePrice(sib)) return sib;
-            const parent = wrap.parentElement;
-            if (!parent) return null;
-            for (const n of parent.children) {
-                if (n === wrap || n.classList.contains("shc-cart-info")) continue;
-                if (looksLikePrice(n)) return n;
-            }
-            return null;
-        }
-
-        function cartDiscountAnchorOf(host) {
-            if (!host) return null;
-            return host.querySelector('[class*="StoreSaleDiscountBox"]') || host;
-        }
-
-        function alignCartInfo(wrap) {
-            if (!wrap || !wrap.isConnected) return;
-            const host = cartPriceHostOf(wrap);
-            if (!host) return;
-            const anchor = cartDiscountAnchorOf(host);
-            if (!anchor) return;
-            wrap.style.transform = "";
-            const a = wrap.getBoundingClientRect();
-            const b = anchor.getBoundingClientRect();
-            if (!a.height || !b.height) return;
-            const dy = Math.round((b.top + b.height / 2) - (a.top + a.height / 2));
-            wrap.style.transform = dy ? `translateY(${dy}px)` : "";
-        }
-        function alignAllCartInfos() {
-            document.querySelectorAll(".shc-cart-info").forEach(alignCartInfo);
-        }
         function renderInto(wrap, info) {
             wrap.textContent = "";
             if (!info || !info.current) return;
-            wrap.appendChild(priceBlock(info));
+            wrap.appendChild(createPriceElement(info, "price", false, fmtPrice));
         }
 
         function renderCountdown(host, info) {
@@ -6682,33 +6711,46 @@
             host.appendChild(makeCountdown(end));
         }
 
-        function addRemoveHost(row) {
-            const ctrls = [ ...row.querySelectorAll('button, [role="button"], a') ];
-            const rm = ctrls.find(b => RE_REMOVE.test((b.textContent || "").trim()));
-            if (!rm) return null;
-            const add = ctrls.find(b => /^\s*(添加|Add)\s*$/i.test((b.textContent || "").trim()));
-            if (add && add !== rm) {
-                let node = rm;
-                while (node && node !== row && !node.contains(add)) node = node.parentElement;
-                if (node && node !== row && node.parentElement) return node;
-            }
-
-            let node = rm;
-            while (node.parentElement && node.parentElement !== row && node.parentElement.children.length < 2) {
-                node = node.parentElement;
-            }
-            return node.parentElement ? node : null;
+        async function bundleWindow(item) {
+            const childIds = item.childIds || [];
+            if (!childIds.length) return null;
+            const kids = await fetchItems(childIds.slice(0, 12)).catch(() => ({}));
+            const ds = Object.values(kids)
+                .map(x => x && x.current)
+                .filter(c => c && Number(c.cut) > 0 && Number.isFinite(c.discountEndsAt));
+            if (!ds.length) return null;
+            return {
+                ends: Math.max(...ds.map(c => c.discountEndsAt)),
+                starts: Math.min(...ds.map(c => c.discountStartsAt || c.discountEndsAt))
+            };
         }
+
         function mountRow(row) {
             if (row.querySelector(".shc-cart-info")) return;
-            const item = rowItem(row);
+            const item = cartRowItem(row);
             if (!item) return;
             const appid = item.id;
             item.row = row;
 
-            const priceBox = priceHost(row);
-            const iconBox = priceBox ? null : platformHost(row);
-            const host = priceBox || iconBox || titleHost(row);
+            if (item.kind !== "app") {
+                if (row.querySelector(".shc-cart-countdown-host")) return;
+                const actions = cartAddRemoveHost(row);
+                if (!actions || !actions.parentElement) return;
+                const cdHost = document.createElement("div");
+                cdHost.className = "shc-cart-countdown-host";
+                cdHost.dataset.appid = appid;
+                actions.parentElement.insertBefore(cdHost, actions);
+                bundleWindow(item).then(win => {
+                    if (!win || !(win.ends > Date.now()) || !cdHost.isConnected) return;
+                    cdHost.textContent = "";
+                    cdHost.appendChild(makeCountdown(win.ends));
+                });
+                return;
+            }
+
+            const priceBox = cartPriceHost(row);
+            const iconBox = priceBox ? null : cartPlatformHost(row);
+            const host = priceBox || iconBox || cartTitleHost(row);
             if (!host || !host.parentElement) return;
             const wrap = document.createElement("div");
             wrap.className = "shc-cart-info";
@@ -6717,7 +6759,7 @@
             if (priceBox) host.parentElement.insertBefore(wrap, host);
             else host.parentElement.insertBefore(wrap, host.nextSibling);
 
-            const actions = addRemoveHost(row);
+            const actions = cartAddRemoveHost(row);
             let cdHost = null;
             if (actions && actions.parentElement) {
                 cdHost = row.querySelector(".shc-cart-countdown-host");
@@ -6730,10 +6772,10 @@
             }
             loadInfo(appid, item).then(info => {
                 renderInto(wrap, info);
-                alignCartInfo(wrap);
+                cartAlignInfo(wrap);
                 if (cdHost) {
                     renderCountdown(cdHost, info);
-                    alignCountdown(wrap, cdHost);
+                    cartAlignCountdown(wrap, cdHost);
                 }
             });
         }
@@ -6742,8 +6784,8 @@
         }
 
         try { window.__shcCartReport = () => cartRows().map(row => ({
-            appid: rowAppid(row),
-            kind: (rowItem(row) || {}).kind || null,
+            appid: cartRowAppid(row),
+            kind: (cartRowItem(row) || {}).kind || null,
             mounted: !!row.querySelector(".shc-cart-info"),
             anchor: (row.querySelector(".shc-cart-info") || {}).dataset ? row.querySelector(".shc-cart-info").dataset.shcAnchor : null,
             countdown: !!row.querySelector(".shc-cart-countdown-host .shc-discount-time"),
@@ -6751,7 +6793,7 @@
         })); } catch (_) {}
 
         const start = () => {
-            const realign = () => { alignAllCountdowns(); alignAllCartInfos(); };
+            const realign = () => { cartAlignAllCountdowns(); cartAlignAllInfos(); };
             scan();
             realign();
 
@@ -6762,7 +6804,9 @@
             }, { passive: true });
 
             setInterval(() => {
-                document.querySelectorAll(".shc-cart-info .shc-discount-time, .shc-cart-countdown-host .shc-discount-time").forEach(paintCountdown);
+                const nodes = document.querySelectorAll(".shc-cart-info .shc-discount-time, .shc-cart-countdown-host .shc-discount-time");
+                if (!nodes.length) return;
+                nodes.forEach(el => paintDiscountTime(el));
             }, 1000);
             let timer = null;
             new MutationObserver(() => {
@@ -6778,7 +6822,7 @@
     function boot() {
         if (booted) return;
         booted = true;
-        try { injectStyle(); watchNativeStyles(); } catch (e) { /* 样式挂不上也不能连累数据与绘制 */ }
+        try { injectStyle(); watchNativeStyles(); } catch (e) { }
 
         wishlistItemsPromise = fetchWishlistItems().catch(() => null);
 
@@ -6786,10 +6830,38 @@
 
         nativeStylesReady(3000).then(() => { initWishlist(); });
     }
-    // 脚本样式在 document-start 就和原生样式表一起进 <head>，不等 DOMContentLoaded。
-    // 这里的异常必须吞掉：脚本主体后面还有初始化，一个早期异常会让整个脚本静默失效。
-    try { injectStyle(); watchNativeStyles(); } catch (e) {  }
+    if (!IS_CART_PAGE) {
+        try { injectStyle(); watchNativeStyles(); } catch (e) {  }
 
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
-    else boot();
+        if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
+        else boot();
+    }
+    if (IS_CART_PAGE) {
+        try { mountCartStyle(); } catch (_) {}
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", () => {
+                try { mountCartStyle(); } catch (_) {}
+                startCartEnhancer();
+            }, { once: true });
+        } else {
+            try { mountCartStyle(); } catch (_) {}
+            startCartEnhancer();
+        }
+    }
+
+    // 油猴脚本菜单：清除数据缓存（保留地区记忆与限流状态）
+    try {
+        if (typeof GM_registerMenuCommand === "function") {
+            GM_registerMenuCommand(
+                IS_ZH ? "清除缓存" : "Clear cache",
+                () => {
+                    const n = clearDataCache();
+                    const msg = IS_ZH
+                        ? `已清除 ${n} 项缓存。请刷新页面重新获取数据。`
+                        : `Cleared ${n} cache entries (region & rate-limit state kept). Please reload the page.`;
+                    try { alert(msg); } catch (_) { console.info("[SHC] " + msg); }
+                }
+            );
+        }
+    } catch (_) {}
 })();
