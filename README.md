@@ -109,17 +109,20 @@
 
 <a id="只看史低"></a>
 ## 只看史低
-![只看史低](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_11.45.20.png)
-
 * 点击切换愿望单价格处于史低的游戏，此时汇总栏只统计史低页的游戏价格。
 * 在此页面点击全部加购按钮，只加购史低页的游戏。
 
+![只看史低](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_11.45.20.png)
+
+
 <a id="一键加购"></a>
 ## 一键加购
-![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_12.00.26.png)
-![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot-11.26.02.png)
 * 可以一键加购整个愿望单的项目，当开启“只看史低”时，仅把史低游戏加入购物车。
 * 开启脚本会会自动跳过 steam 的加入购物车成功提示的弹窗。
+* 
+![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_12.00.26.png)
+![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot-11.26.02.png)
+
 
 <a id="使用与安装"></a>
 
