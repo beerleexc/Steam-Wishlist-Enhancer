@@ -119,7 +119,7 @@
 ## 一键加购
 * 可以一键加购整个愿望单的项目，当开启“只看史低”时，仅把史低游戏加入购物车。
 * 开启脚本会会自动跳过 steam 的加入购物车成功提示的弹窗。
-* 
+  
 ![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot_12.00.26.png)
 ![全部加购](https://raw.githubusercontent.com/beerleexc/Steam-Wishlist-Enhancer/main/assets/CleanShot-11.26.02.png)
 
@@ -231,4 +231,4 @@ AugmentedSteam Api 地区若拿不到史低，会用小黑盒Api 兜底；小黑
 </p>
 
 作者：**beerlee**  
-版本：**1.8.3**
+版本：**2.0.1**
