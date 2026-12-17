@@ -228,14 +228,6 @@ AugmentedSteam Api 地区若拿不到史低，会用小黑盒Api 兜底；小黑
 版本：**1.8.3**
 
 
-# Steam Wishlist Enhancer
-
-在 Steam 愿望单和购物车页面里，直接查看多地区价格、历史最低价、金额合计与促销倒计时的油猴脚本。
-
-- 版本：2.0
-- 作者：beerlee
-- 许可：MIT
-- 项目地址：<https://github.com/beerleexc/Steam-Wishlist-Enhancer>
 
 
 
